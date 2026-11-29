@@ -109,6 +109,7 @@ export default function CollectionSettingsModal(
             <option value="none">No Auth</option>
             <option value="bearer">Bearer Token</option>
             <option value="apikey">API Key (header)</option>
+            <option value="basic">Basic Auth</option>
           </select>
 
           {auth.type === 'bearer' && (
@@ -148,6 +149,26 @@ export default function CollectionSettingsModal(
                 onChange={(e) => set({ value: e.target.value })}
               />
               <p className="hint">→ <code>{`${auth.header || 'Header'}: ${auth.value}`}</code></p>
+            </>
+          )}
+
+          {auth.type === 'basic' && (
+            <>
+              <label className="field-label">Username</label>
+              <input
+                className="modal-name"
+                value={auth.username}
+                placeholder="{{username}}"
+                onChange={(e) => set({ username: e.target.value })}
+              />
+              <label className="field-label">Password</label>
+              <input
+                className="modal-name"
+                value={auth.password}
+                placeholder="{{password}}"
+                onChange={(e) => set({ password: e.target.value })}
+              />
+              <p className="hint">→ <code>{`Authorization: Basic base64(${auth.username}:${auth.password})`}</code></p>
             </>
           )}
         </div>

@@ -12,6 +12,7 @@ data/flows/*.json
 data/flow_folders.json
 data/base_urls.json
 data/uploads/
+data/runs/
 *.log
 .DS_Store
 .claude/settings.local.json

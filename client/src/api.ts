@@ -1,7 +1,7 @@
 // Thin wrapper around the backend API.
 import type {
   Collection, Environment, FileMeta, Flow, FlowReport, Folder, HttpRunResult,
-  SavedRequest, ShellRunResult, Vars,
+  RunSummary, SavedRequest, ShellRunResult, SuiteReport, Vars,
 } from './types.ts';
 
 // Every response carries the server's revision as of the moment it was sent,
@@ -130,9 +130,18 @@ export const api = {
   deleteFlow: (id: string) => j<{ ok: boolean }>('DELETE', `/api/flows/${id}`),
   runFlow: (id: string, payload?: { environment?: string | null }, signal?: AbortSignal) =>
     j<FlowReport>('POST', `/api/flows/${id}/run`, payload || {}, signal),
+  // `vars` seeds the run — what the last run captured, so a step that needs an
+  // id an earlier step created can run on its own.
   runFlowStep: (
-    id: string, stepId: string, payload?: { environment?: string | null }, signal?: AbortSignal,
+    id: string, stepId: string, payload?: { environment?: string | null; vars?: Vars },
+    signal?: AbortSignal,
   ) => j<FlowReport>('POST', `/api/flows/${id}/steps/${stepId}/run`, payload || {}, signal),
+  // Every flow under a folder (sub-folders included), one after another.
+  runFlows: (payload: { folder_id?: string; flow_ids?: string[]; environment?: string }, signal?: AbortSignal) =>
+    j<SuiteReport>('POST', '/api/flows/run', payload, signal),
+  // A flow's last runs, newest first, and one of them in full.
+  listFlowRuns: (id: string) => j<RunSummary[]>('GET', `/api/flows/${id}/runs`),
+  getFlowRun: (id: string, runId: string) => j<FlowReport>('GET', `/api/flows/${id}/runs/${runId}`),
 
   // The tree flows are filed under. Its own endpoints, because a folder is not
   // part of any one flow — it outlives the flows put in it.

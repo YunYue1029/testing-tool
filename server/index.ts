@@ -4,16 +4,17 @@ import path from 'path';
 import fs from 'fs';
 import {
   ensureDirs, collections, environments, flows, flowFolders, migrateFlowGroups,
-  baseUrls, files, revision, DATA_DIR,
+  baseUrls, files, runs, revision, DATA_DIR,
 } from './store.ts';
 import { newId } from './ids.ts';
 import { convertPostmanCollection, convertPostmanEnvironment } from './postman.ts';
 import { SendError, runRequest, runShellRequest } from './runner.ts';
-import { runFlow } from './flow.ts';
+import { runFlow, runSuite } from './flow.ts';
+import { allowedRequest } from './guard.ts';
 import { exportWorkspace, importWorkspace } from './workspace.ts';
 import { baseUrlVar, collectionUrlVar, folderWithDescendants } from './resolve.ts';
 import type {
-  Collection, CollectionInput, EnvironmentInput, FlowInput, Folder, SavedRequest,
+  Collection, CollectionInput, EnvironmentInput, Flow, FlowInput, Folder, SavedRequest, Vars,
 } from './types.ts';
 
 const app = express();
@@ -23,6 +24,15 @@ const PORT = process.env.PORT || 7620;
 // boundary), so anyone who can reach this port can run code as this process.
 // HOST overrides the bind address; there is no good reason to widen it.
 const HOST = process.env.HOST || '127.0.0.1';
+
+// Before anything else under /api: a request whose Host or Origin is not this
+// machine is a page elsewhere reaching in (see guard.ts), and is refused
+// before it can run anything.
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  const verdict = allowedRequest(req.headers.host, req.headers.origin, HOST);
+  if (verdict.ok) return next();
+  return res.status(403).json({ error: `Refused: ${verdict.reason}` });
+});
 
 // Every API answer says which revision of the data it reflects, so a caller
 // that just wrote can tell its own change from someone else's without a second
@@ -141,17 +151,56 @@ app.get('/api/flows/:id', asyncH(async (req, res) => {
 app.post('/api/flows', asyncH(async (req, res) => res.json(await flows.save(req.body || {}))));
 app.put('/api/flows/:id', asyncH(async (req, res) =>
   res.json(await flows.save({ ...(req.body as FlowInput), id: req.params.id }))));
-app.delete('/api/flows/:id', asyncH(async (req, res) =>
-  res.json({ ok: await flows.remove(req.params.id) })));
+app.delete('/api/flows/:id', asyncH(async (req, res) => {
+  const ok = await flows.remove(req.params.id);
+  if (ok) await runs.removeFor(req.params.id);
+  return res.json({ ok });
+}));
 
+// A full run is kept in the flow's history, and the report says under which id.
 app.post('/api/flows/:id/run', asyncH(async (req, res) => {
   const flow = await flows.get(req.params.id);
   if (!flow) return res.status(404).json({ error: 'Not found' });
   const { environment } = req.body || {};
-  return res.json(await runFlow(flow, {
+  const report = await runFlow(flow, {
     environmentId: environment || undefined,
     abortSignal: callerGone(res),
+  });
+  return res.json(await runs.save(report));
+}));
+
+// Several flows in one go: the flows filed under a folder (its sub-folders
+// included), or a list of ids, or with neither every flow there is. Each one is
+// kept in its own history as it finishes.
+app.post('/api/flows/run', asyncH(async (req, res) => {
+  const { folder_id: folderId, flow_ids: flowIds, environment } = req.body || {};
+  const all = await flows.list();
+  let picked: Flow[];
+  if (Array.isArray(flowIds) && flowIds.length) {
+    picked = flowIds.map((id: string) => all.find((f) => f.id === id)).filter((f): f is Flow => !!f);
+    if (picked.length !== flowIds.length) return res.status(404).json({ error: 'Some of those flows do not exist' });
+  } else if (folderId) {
+    const folders = await flowFolders.list();
+    if (!folders.some((f) => f.id === folderId)) return res.status(404).json({ error: 'No such flow folder' });
+    const inside = folderWithDescendants(folders, folderId);
+    picked = all.filter((f) => f.folderId && inside.includes(f.folderId));
+  } else {
+    picked = all;
+  }
+  picked.sort((a, b) => a.name.localeCompare(b.name));
+  return res.json(await runSuite(picked, {
+    environmentId: environment || undefined,
+    abortSignal: callerGone(res),
+    onReport: (r) => runs.save(r),
   }));
+}));
+
+// A flow's past runs, newest first, and one of them in full.
+app.get('/api/flows/:id/runs', asyncH(async (req, res) => res.json(await runs.list(req.params.id))));
+app.get('/api/flows/:id/runs/:runId', asyncH(async (req, res) => {
+  const r = await runs.get(req.params.id, req.params.runId);
+  if (!r) return res.status(404).json({ error: 'Not found' });
+  return res.json(r);
 }));
 
 // One step on its own, for the loop of fixing a request and trying it again
@@ -159,20 +208,27 @@ app.post('/api/flows/:id/run', asyncH(async (req, res) => {
 // a one-step flow, so assertions, extractions and the report come out identical
 // to the step's entry in a full run.
 //
-// It starts with only the flow's own vars: whatever an earlier step captured is
-// simply not there, and a step built on {{an_id_from_step_3}} will say so rather than
-// quietly passing. Variables the environment defines resolve as usual.
+// It starts with the flow's own vars plus whatever the caller passes in `vars`
+// — typically what the last run captured, so a step built on
+// {{an_id_from_step_3}} can be tried again without the steps before it. Left
+// out, an earlier step's capture is simply not there, and the step says so
+// rather than quietly passing. Variables the environment defines resolve as usual.
 app.post('/api/flows/:id/steps/:stepId/run', asyncH(async (req, res) => {
   const flow = await flows.get(req.params.id);
   if (!flow) return res.status(404).json({ error: 'Not found' });
   const step = (flow.steps || []).find((s) => s.id === req.params.stepId);
   if (!step) return res.status(404).json({ error: 'No such step in this flow' });
-  const { environment } = req.body || {};
+  const { environment, vars } = req.body || {};
+  const seed: Vars = {};
+  if (vars && typeof vars === 'object') {
+    for (const [k, v] of Object.entries(vars)) if (v != null) seed[k] = String(v);
+  }
   // Asking for this one step by hand is saying to run it — reporting "skipped"
   // back at someone who just pressed run would be a joke at their expense.
   return res.json(await runFlow({ ...flow, steps: [{ ...step, enabled: true }] }, {
     environmentId: environment || undefined,
     abortSignal: callerGone(res),
+    vars: seed,
   }));
 }));
 
@@ -228,7 +284,10 @@ app.delete('/api/flow-folders/:fid', asyncH(async (req, res) => {
   if (!folders.some((f) => f.id === req.params.fid)) return res.status(404).json({ error: 'Not found' });
   const doomed = folderWithDescendants(folders, req.params.fid);
   const inside = (await flows.list()).filter((f) => doomed.includes(f.folderId as string));
-  for (const f of inside) await flows.remove(f.id);
+  for (const f of inside) {
+    await flows.remove(f.id);
+    await runs.removeFor(f.id);
+  }
   let found = false;
   const list = await flowFolders.update((cur) => {
     // Checked again under the lock: the tree it has to be true of is the one
@@ -350,10 +409,17 @@ app.post('/api/collections/:id/folders', asyncH(async (req, res) => {
 
 app.patch('/api/collections/:id/folders/:fid', asyncH(async (req, res) => {
   const { name, parentId } = req.body || {};
+  let cycle = false;
   const c = await collections.update(req.params.id, (cur) => {
     const folders = (cur.folders || []).slice();
     const idx = folders.findIndex((f) => f.id === req.params.fid);
     if (idx < 0) return null;
+    // The same cut-off branch a flow folder filed inside itself would make —
+    // and here every request in it would lose its {{dy_url}} path too.
+    if (parentId && folderWithDescendants(folders, req.params.fid).includes(parentId)) {
+      cycle = true;
+      return null;
+    }
     folders[idx] = {
       ...folders[idx]!,
       ...(name !== undefined ? { name } : {}),
@@ -361,7 +427,8 @@ app.patch('/api/collections/:id/folders/:fid', asyncH(async (req, res) => {
     };
     return { ...cur, folders };
   });
-  updated(res)(c);
+  if (cycle) return res.status(400).json({ error: 'A folder cannot be filed inside itself' });
+  return updated(res)(c);
 }));
 
 // Deleting a folder takes its subtree and the requests inside with it — worked

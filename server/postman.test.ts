@@ -189,14 +189,20 @@ test('request details', async (t) => {
     assert.equal(r.activeBodyId, r.bodies![0]!.id);
   });
 
-  await t.test('turns urlencoded into a text body with the right header', () => {
+  await t.test('turns urlencoded into urlencoded rows, a disabled one kept switched off', () => {
     const col = convert(exportOf([req('form', 'https://h/x', {
-      method: 'POST', body: { mode: 'urlencoded', urlencoded: [{ key: 'a', value: '1' }] },
+      method: 'POST',
+      body: {
+        mode: 'urlencoded',
+        urlencoded: [{ key: 'a', value: '1 & 2' }, { key: 'b', value: 'x', disabled: true }],
+      },
     })]));
     const r = byName(col, 'form');
-    assert.equal(r.bodyType, 'text');
-    assert.equal(r.bodies![0]!.content, 'a=1');
-    assert.ok(r.headers!.some((h) => h.key === 'Content-Type' && h.value === 'application/x-www-form-urlencoded'));
+    assert.equal(r.bodyType, 'urlencoded');
+    assert.deepEqual(r.form!.filter((f) => f.key), [
+      { key: 'a', type: 'text', value: '1 & 2', enabled: true },
+      { key: 'b', type: 'text', value: 'x', enabled: false },
+    ]);
   });
 
   await t.test('keeps a file field as an empty row with the original path as a hint', () => {

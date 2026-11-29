@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Sidebar from './components/Sidebar.tsx';
 import RequestPanel from './components/RequestPanel.tsx';
 import ResponsePanel from './components/ResponsePanel.tsx';
@@ -7,6 +7,7 @@ import SaveRequestModal from './components/SaveRequestModal.tsx';
 import CollectionSettingsModal from './components/CollectionSettingsModal.tsx';
 import TransferModal from './components/TransferModal.tsx';
 import FlowPanel from './components/FlowPanel.tsx';
+import SuiteRunModal from './components/SuiteRunModal.tsx';
 import ShellTestPanel from './components/ShellTestPanel.tsx';
 import { api } from './api.ts';
 import useWorkspace from './useWorkspace.ts';
@@ -26,7 +27,9 @@ import {
   newId, folderPath, folderWithDescendants, composeUrl, dyUrl, DEFAULT_BASE_URL,
   applyCollectionBaseUrl, describeAuth, requestVars, buildUrl,
 } from './util.ts';
-import type { Collection, Environment, Flow, Folder, SavedRequest, Vars } from './types.ts';
+import type {
+  Collection, Environment, Flow, Folder, SavedRequest, SuiteReport, Vars,
+} from './types.ts';
 
 // What the save dialog answers with: where to file the request, and the name
 // to file it under. `newCollectionName` is set instead of `collectionId` when
@@ -60,6 +63,11 @@ export default function App() {
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [settingsColId, setSettingsColId] = useState<string | null>(null); // collection being configured
   const [transfer, setTransfer] = useState<TransferState | null>(null);
+  // A folder's flows run as one pass: which folder, and what came back.
+  const [suite, setSuite] = useState<{
+    folder: Folder; flows: Flow[]; report: SuiteReport | null; error: string | null;
+  } | null>(null);
+  const suiteAbort = useRef<AbortController | null>(null);
 
   const ws = useWorkspace(
     // The open request or flow may be among what changed; each takes the
@@ -202,6 +210,31 @@ export default function App() {
     fd.forgetReports([flow.id]);
     fd.discard();
   });
+
+  // Every flow under a folder, sub-folders included. A flow pinned to an
+  // environment keeps it; the rest run in the one selected above. Each
+  // report lands on its flow, so opening one shows what this pass found.
+  async function runFlowFolder(folder: Folder) {
+    const inside = folderWithDescendants(flowFolders, folder.id);
+    const list = flows.filter((f) => f.folderId && inside.includes(f.folderId));
+    if (!list.length) { setNotice(`"${folder.name}" has no flows to run`); return; }
+    await fd.flush();
+    const controller = new AbortController();
+    suiteAbort.current = controller;
+    setSuite({ folder, flows: list, report: null, error: null });
+    try {
+      const report = await api.runFlows(
+        { folder_id: folder.id, environment: activeEnvId || undefined }, controller.signal,
+      );
+      for (const r of report.flows) fd.showReport(r.flowId, r);
+      setSuite((cur) => cur && { ...cur, report });
+    } catch (e) {
+      const stopped = (e as Error).name === 'AbortError';
+      setSuite((cur) => cur && { ...cur, error: stopped ? 'Stopped before it finished' : (e as Error).message });
+    } finally {
+      suiteAbort.current = null;
+    }
+  }
 
   async function openFlow(f: Flow) {
     // The request's pending edit is written on the way out; nothing here
@@ -436,6 +469,7 @@ export default function App() {
     onMoveFlowFolder: moveFlowFolder,
     onNewFlowFolder: newFlowFolder,
     onRenameFlowFolder: renameFlowFolder,
+    onRunFlowFolder: runFlowFolder,
     onDeleteFlowFolder: deleteFlowFolder,
   });
 
@@ -466,6 +500,7 @@ export default function App() {
             onRunStep={(stepId) => fd.runStep(stepId, flowEnvId)}
             onStop={fd.stop}
             onClearReport={() => fd.forgetReports([flow.id])}
+            onShowReport={(r) => fd.showReport(flow.id, r)}
             onDelete={deleteFlow}
             running={fd.running}
             runningStep={fd.runningStep}
@@ -566,6 +601,18 @@ export default function App() {
           onConfirm={(include: string[]) => (transfer.mode === 'import'
             ? runImport(transfer.data, include)
             : runExport(include))}
+        />
+      )}
+
+      {suite && (
+        <SuiteRunModal
+          folderName={suite.folder.name}
+          flows={suite.flows}
+          report={suite.report}
+          error={suite.error}
+          onOpenFlow={(f) => { setSuite(null); openFlow(f); }}
+          onStop={() => { if (suiteAbort.current) suiteAbort.current.abort(); }}
+          onClose={() => setSuite(null)}
         />
       )}
 

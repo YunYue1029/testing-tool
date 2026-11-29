@@ -134,14 +134,16 @@ function convertRequest(item: PmItem, folderId: string | null): HttpRequest {
     const lang = b.options && b.options.raw && b.options.raw.language;
     bodyType = lang === 'json' || /^\s*[[{]/.test(b.raw) ? 'json' : 'text';
   } else if (b.mode === 'urlencoded') {
-    content = (b.urlencoded || [])
-      .filter((f) => f.disabled !== true && f.key)
-      .map((f) => `${f.key}=${f.value == null ? '' : f.value}`)
-      .join('&');
-    bodyType = 'text';
-    if (!headers.some((h) => h.key.toLowerCase() === 'content-type')) {
-      headers.push(row('Content-Type', 'application/x-www-form-urlencoded'));
-    }
+    // Rows of their own, encoded when sent — joining them into a text body
+    // here sent a value with a space or an & in it broken. The sender sets
+    // Content-Type itself.
+    form = (b.urlencoded || [])
+      .filter((f) => f.key)
+      .map((f): FormRow => ({
+        key: f.key!, type: 'text', value: f.value == null ? '' : String(f.value), enabled: f.disabled !== true,
+      }));
+    form.push({ key: '', type: 'text', value: '', enabled: true });
+    bodyType = 'urlencoded';
   } else if (b.mode === 'formdata') {
     // Real multipart rows. A file field's bytes aren't in the export (Postman
     // only records the exporting machine's path), so the row is created empty

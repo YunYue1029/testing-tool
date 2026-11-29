@@ -114,7 +114,10 @@ export default function useRequestDraft({ activeEnvId, putCollection, setEnviron
 
       setResponse(out.response);
       if (out.script) {
-        setScriptResult(out.script.error ? { error: out.script.error } : { saved: out.script.saved });
+        setScriptResult({
+          ...(out.script.error ? { error: out.script.error } : { saved: out.script.saved }),
+          ...(out.script.logs ? { logs: out.script.logs } : {}),
+        });
         // env.set() wrote into the active environment server-side.
         if (out.script.saved) setEnvironments(await api.listEnvironments());
       }

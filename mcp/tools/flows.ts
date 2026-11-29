@@ -3,8 +3,75 @@
 import { z } from 'zod';
 import { api } from '../api.ts';
 import { folderPath } from '../../server/resolve.ts';
-import { clipped, flowOut, inlineFromMcp, inlineIn, requireEnv, varsToRows, varValue } from '../shape.ts';
+import {
+  clipped, flowOut, requireEnv, stepIn, stepsFromMcp, varsToRows, varValue,
+} from '../shape.ts';
+import type { FlowReport, StepReport } from '../../server/types.ts';
 import type { Tool } from '../server.ts';
+
+// One step of a report, compact on purpose: a passing step is one line, a
+// failing one carries what broke, what was sent and the head of the body — a
+// full report of every passing step's response would crowd out the reason the
+// run actually failed.
+function stepOut(s: StepReport, maxBody?: number): unknown {
+  if (s.skipped) return `- ${s.name}: skipped (${s.skipped})`;
+  // A shell step has no status to report; its exit code is the verdict.
+  const verdict = s.mode === 'shell' ? `exit ${s.exitCode}` : s.status;
+  const tries = s.attempts ? `, ${s.attempts} attempts` : '';
+  if (s.ok) {
+    const got = s.extracted && Object.keys(s.extracted).length
+      ? ` -> ${Object.entries(s.extracted).map(([k, v]) => `${k}=${v.length > 60 ? `${v.slice(0, 60)}…` : v}`).join(', ')}`
+      : '';
+    return `PASS ${s.name}: ${verdict} (${s.timeMs}ms${tries})${got}`;
+  }
+  return {
+    step: s.name,
+    step_id: s.id,
+    status: verdict,
+    ...(s.attempts ? { attempts: s.attempts } : {}),
+    failed: (s.assertions || []).filter((a) => !a.ok).map((a) => a.detail),
+    // What the step sent, with this run's variables resolved into it — a
+    // step usually fails because the call was not the one intended, and
+    // the saved request cannot show that: an id captured two steps back
+    // only exists in the url and body that actually went out.
+    ...(s.mode === 'shell'
+      ? { sent: s.command }
+      : s.request
+        ? {
+          sent: `${s.request.method} ${s.request.url}`,
+          ...(s.request.body ? clipped('sent_body', s.request.body, maxBody) : {}),
+        }
+        : {}),
+    ...(s.error ? { error: s.error } : {}),
+    ...(s.hint ? { hint: s.hint } : {}),
+    ...(s.script && s.script.error ? { script_error: s.script.error } : {}),
+    // What the script printed — the only view of what it saw.
+    ...(s.script && s.script.logs ? { script_logs: s.script.logs.slice(-50) } : {}),
+    // Where a failing command explains itself — and, when the shell the
+    // run was sharing had died, that this one started from nothing.
+    ...(s.shell && s.shell.stderr ? clipped('stderr', s.shell.stderr, maxBody) : {}),
+    ...(s.freshShell ? { fresh_shell: true } : {}),
+    // The report carries the whole body for every step; a failure report
+    // here wants the head of it, not twenty thousand characters.
+    ...(s.response && s.response.body ? clipped('body', s.response.body, maxBody) : {}),
+  };
+}
+
+function reportOut(report: FlowReport, maxBody?: number) {
+  if (!report.steps.length) {
+    return { flow: report.name, ok: true, note: 'This flow has no steps yet — nothing ran.' };
+  }
+  return {
+    flow: report.name,
+    flow_id: report.flowId,
+    ok: report.ok,
+    ...(report.runId ? { run_id: report.runId } : {}),
+    started_at: report.startedAt,
+    duration_ms: report.durationMs,
+    steps: report.steps.map((s) => stepOut(s, maxBody)),
+    vars: report.vars,
+  };
+}
 
 export function register(tool: Tool): void {
   tool('list_flows', {
@@ -58,6 +125,27 @@ export function register(tool: Tool): void {
     return { folder_id: folder.id, name: folder.name, path: folderPath(folders, folder.id) };
   });
 
+  tool('update_flow_folder', {
+    title: 'Rename or move a flow folder',
+    description:
+      'Rename a flow folder (name) or move it under another (parent_folder_id; "" for the top ' +
+      'level). Its flows and sub-folders go with it.',
+    inputSchema: {
+      folder_id: z.string(),
+      name: z.string().optional(),
+      parent_folder_id: z.string().optional(),
+    },
+  }, async ({ folder_id, name, parent_folder_id }) => {
+    const folders = await api.patchFlowFolder(folder_id, {
+      ...(name !== undefined ? { name } : {}),
+      ...(parent_folder_id !== undefined ? { parentId: parent_folder_id || null } : {}),
+    });
+    const f = folders.find((x) => x.id === folder_id)!;
+    return {
+      folder_id: f.id, name: f.name, parent_folder_id: f.parentId || null, path: folderPath(folders, f.id),
+    };
+  });
+
   tool('get_flow', {
     title: 'Get a flow',
     description:
@@ -77,11 +165,12 @@ export function register(tool: Tool): void {
     title: 'Save a flow',
     description:
       'Create (no flow_id) or update (flow_id) a flow: name, description, folder_id, environment, ' +
-      'vars, shell_session, shell_cwd and steps — each mode "inline" ' +
-      '(inline:{method,url,headers,params,body_type,body,auth}), "shell" (command, cwd, timeout_ms) ' +
-      'or "saved" (collection_id + request_id), with extract, assert, when, script, always, ' +
-      'enabled, overrides. steps always replace the stored list whole; on update every other ' +
-      'omitted field is kept (omitting folder_id leaves a new flow at the root). environment pins ' +
+      'vars, shell_session, shell_cwd, cookie_jar and steps — each mode "inline" ' +
+      '(inline:{method,url,headers,params,body_type,body,auth,follow_redirects}), "shell" ' +
+      '(command, cwd) or "saved" (collection_id + request_id), with extract, assert, when, script, ' +
+      'always, enabled, retry, timeout_ms, overrides. steps always replace the stored list ' +
+      'whole; on update every other omitted field is kept (omitting folder_id leaves a new flow ' +
+      'at the root). environment pins ' +
       'every run to one environment — leave it out unless the flow only makes sense against one ' +
       'deployment. See the instructions for how to write steps.',
     inputSchema: {
@@ -94,59 +183,12 @@ export function register(tool: Tool): void {
       // What the flow's shell steps run in, for all of them at once.
       shell_session: z.boolean().optional(),
       shell_cwd: z.string().optional(),
-      steps: z.array(z.object({
-        // The id get_flow reported, so a step stays the same step across a save.
-        // Left out, the store mints a fresh one, stranding whatever still points
-        // at the old id — a single-step run, or a step opened in the UI.
-        id: z.string().optional(),
-        name: z.string().optional(),
-        mode: z.enum(['saved', 'inline', 'shell']).optional(),
-        collection_id: z.string().optional(),
-        request_id: z.string().optional(),
-        // Same auth a saved request has. A login typed into a flow needs
-        // {"type":"none"} for exactly the reason one saved does.
-        inline: inlineIn.optional(),
-        // Shell mode. {{vars}} in the command are resolved at run time, so a
-        // command can go looking for what an earlier step captured. `cwd` is a
-        // cd in the shell the flow shares, so the steps after this one carry on
-        // from there unless they name a directory of their own.
-        command: z.string().optional(),
-        cwd: z.string().optional(),
-        timeout_ms: z.number().optional(),
-        enabled: z.boolean().optional(),
-        always: z.boolean().optional(),
-        when: z.array(z.object({
-          var: z.string(),
-          op: z.enum(['eq', 'neq', 'exists', 'missing', 'contains', 'matches', 'lt', 'gt']).optional(),
-          value: z.string().optional(),
-        })).optional(),
-        extract: z.array(z.object({
-          var: z.string(),
-          from: z.enum([
-            'body', 'header', 'cookie', 'status', 'time',
-            'stdout', 'stderr', 'exit_code',
-          ]).optional(),
-          path: z.string().optional(),
-        })).optional(),
-        assert: z.array(z.object({
-          source: z.enum([
-            'status', 'body', 'header', 'cookie', 'time',
-            'stdout', 'stderr', 'exit_code',
-          ]),
-          path: z.string().optional(),
-          op: z.enum(['eq', 'neq', 'exists', 'missing', 'contains', 'matches', 'lt', 'gt']).optional(),
-          value: z.union([z.string(), z.number(), z.boolean()]).optional(),
-        })).optional(),
-        script: z.string().optional(),
-        overrides: z.object({
-          url: z.string().optional(),
-          headers: z.record(z.string(), z.string()).optional(),
-          body: z.string().optional(),
-        }).optional(),
-      })),
+      // Carry cookies between steps (per host), the way a browser does.
+      cookie_jar: z.boolean().optional(),
+      steps: z.array(stepIn),
     },
   }, async ({
-    flow_id, name, description, folder_id, environment, vars, shell_session, shell_cwd, steps,
+    flow_id, name, description, folder_id, environment, vars, shell_session, shell_cwd, cookie_jar, steps,
   }) => {
     // An update that says nothing about a field keeps it — editing a step
     // should not quietly wipe the inputs the flow runs with, unpin it or move
@@ -171,43 +213,8 @@ export function register(tool: Tool): void {
           : (!prev || !prev.shell || prev.shell.session !== false),
         cwd: shell_cwd !== undefined ? shell_cwd : ((prev && prev.shell && prev.shell.cwd) || ''),
       },
-      steps: (steps || []).map((s, i) => {
-        // The step says which it is, but a step carrying only an inline request
-        // clearly means inline — making callers state it twice is a trap.
-        const mode = s.mode
-          || (s.command ? 'shell' : (s.inline && !s.request_id ? 'inline' : 'saved'));
-        const where = `Step ${i + 1}${s.name ? ` ("${s.name}")` : ''}`;
-        if (mode === 'inline' && !s.inline) {
-          throw new Error(`${where} is inline but has no inline request — give it inline:{url:…}`);
-        }
-        if (mode === 'shell' && !(s.command || '').trim()) {
-          throw new Error(`${where} is a shell step but has no command — give it command:"…"`);
-        }
-        if (mode === 'saved' && !(s.collection_id && s.request_id)) {
-          throw new Error(
-            `${where} needs collection_id and request_id, mode:"inline" with an inline request, `
-            + 'or mode:"shell" with a command',
-          );
-        }
-        return {
-          id: s.id || undefined,
-          name: s.name || '',
-          mode,
-          collectionId: s.collection_id || null,
-          requestId: s.request_id || null,
-          request: s.inline && inlineFromMcp(s.inline),
-          command: s.command || '',
-          cwd: s.cwd || '',
-          timeout: s.timeout_ms,
-          enabled: s.enabled !== false,
-          always: s.always === true,
-          when: s.when || [],
-          extract: s.extract || [],
-          assert: s.assert || [],
-          script: s.script || '',
-          overrides: s.overrides,
-        };
-      }),
+      cookieJar: cookie_jar !== undefined ? cookie_jar : !!(prev && prev.cookieJar),
+      steps: stepsFromMcp(steps || []),
     };
     const saved = flow_id
       ? await api.updateFlow(flow_id, { ...record, id: flow_id })
@@ -223,7 +230,8 @@ export function register(tool: Tool): void {
     description:
       'Run every step in order: passing steps reported as one line each, failures with the ' +
       'assertion that broke, what was sent and the response body. environment overrides the flow\'s ' +
-      'pinned one; max_body_chars raises the body cap.',
+      'pinned one; max_body_chars raises the body cap. The run is kept in the flow\'s history ' +
+      '(run_id); its vars can seed run_flow_step.',
     inputSchema: {
       flow_id: z.string(),
       environment: z.string().optional(),
@@ -231,49 +239,85 @@ export function register(tool: Tool): void {
     },
   }, async ({ flow_id, environment, max_body_chars }) => {
     const report = await api.runFlow(flow_id, { environment });
-    if (!report.steps.length) {
-      return { flow: report.name, ok: true, note: 'This flow has no steps yet — nothing ran.' };
-    }
-    // Compact on purpose: a full report of every passing step's response would
-    // crowd out the reason the run actually failed.
+    return reportOut(report, max_body_chars);
+  });
+
+  tool('run_flow_step', {
+    title: 'Run one flow step',
+    description:
+      'Run a single step of a flow on its own, for the loop of fixing one step without sitting ' +
+      'through the ones before it. vars seeds the run — pass the vars a previous run_flow ' +
+      'returned, so {{ids}} earlier steps captured still resolve. Not kept in the run history.',
+    inputSchema: {
+      flow_id: z.string(),
+      step_id: z.string(),
+      environment: z.string().optional(),
+      vars: z.record(z.string(), z.string()).optional(),
+      max_body_chars: z.number().int().positive().optional(),
+    },
+  }, async ({ flow_id, step_id, environment, vars, max_body_chars }) => {
+    const report = await api.runFlowStep(flow_id, step_id, { environment, vars });
+    const s = report.steps[0];
     return {
       flow: report.name,
       ok: report.ok,
-      duration_ms: report.durationMs,
-      steps: report.steps.map((s) => {
-        if (s.skipped) return `- ${s.name}: skipped (${s.skipped})`;
-        // A shell step has no status to report; its exit code is the verdict.
-        const verdict = s.mode === 'shell' ? `exit ${s.exitCode}` : s.status;
-        if (s.ok) return `PASS ${s.name}: ${verdict} (${s.timeMs}ms)`;
-        return {
-          step: s.name,
-          status: verdict,
-          failed: (s.assertions || []).filter((a) => !a.ok).map((a) => a.detail),
-          // What the step sent, with this run's variables resolved into it — a
-          // step usually fails because the call was not the one intended, and
-          // the saved request cannot show that: an id captured two steps back
-          // only exists in the url and body that actually went out.
-          ...(s.mode === 'shell'
-            ? { sent: s.command }
-            : s.request
-              ? {
-                sent: `${s.request.method} ${s.request.url}`,
-                ...(s.request.body ? clipped('sent_body', s.request.body, max_body_chars) : {}),
-              }
-              : {}),
-          ...(s.error ? { error: s.error } : {}),
-          ...(s.script ? { script_error: s.script.error } : {}),
-          // Where a failing command explains itself — and, when the shell the
-          // run was sharing had died, that this one started from nothing.
-          ...(s.shell && s.shell.stderr ? clipped('stderr', s.shell.stderr, max_body_chars) : {}),
-          ...(s.freshShell ? { fresh_shell: true } : {}),
-          // The report carries the whole body for every step; a failure report
-          // here wants the head of it, not twenty thousand characters.
-          ...(s.response && s.response.body ? clipped('body', s.response.body, max_body_chars) : {}),
-        };
-      }),
+      step: s ? stepOut(s, max_body_chars) : null,
       vars: report.vars,
     };
+  });
+
+  tool('run_flows', {
+    title: 'Run several flows',
+    description:
+      'Run every flow in a flow folder (sub-folders included), or the flows named in flow_ids, ' +
+      'or with neither every flow — a regression pass. One line per passing flow; a failing ' +
+      'flow carries its failed steps. Each run is kept in its flow\'s history.',
+    inputSchema: {
+      folder_id: z.string().optional(),
+      flow_ids: z.array(z.string()).optional(),
+      environment: z.string().optional(),
+      max_body_chars: z.number().int().positive().optional(),
+    },
+  }, async ({ folder_id, flow_ids, environment, max_body_chars }) => {
+    const suite = await api.runFlows({ folder_id, flow_ids, environment });
+    const failed = suite.flows.filter((r) => !r.ok);
+    return {
+      ok: suite.ok,
+      passed: suite.flows.length - failed.length,
+      total: suite.flows.length,
+      duration_ms: suite.durationMs,
+      flows: suite.flows.map((r) => (r.ok
+        ? `PASS ${r.name} (${r.steps.length} steps, ${r.durationMs}ms)`
+        : {
+          flow: r.name,
+          flow_id: r.flowId,
+          run_id: r.runId,
+          failed_steps: r.steps.filter((st) => !st.ok && !st.skipped).map((st) => stepOut(st, max_body_chars)),
+        })),
+    };
+  });
+
+  tool('list_flow_runs', {
+    title: 'List a flow\'s past runs',
+    description:
+      'The last runs of a flow, newest first (run_id, ok, started_at, duration, failed step count). ' +
+      'With run_id, that run\'s report in run_flow\'s shape instead.',
+    inputSchema: {
+      flow_id: z.string(),
+      run_id: z.string().optional(),
+      max_body_chars: z.number().int().positive().optional(),
+    },
+  }, async ({ flow_id, run_id, max_body_chars }) => {
+    if (run_id) return reportOut(await api.getFlowRun(flow_id, run_id), max_body_chars);
+    const list = await api.listFlowRuns(flow_id);
+    return list.map((r) => ({
+      run_id: r.runId,
+      ok: r.ok,
+      started_at: r.startedAt,
+      duration_ms: r.durationMs,
+      steps: r.steps,
+      failed: r.failed,
+    }));
   });
 
   tool('delete_flow', {

@@ -8,7 +8,8 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "test": "node --test \"server/*.test.ts\"",
+    "test": "node --test \"server/*.test.ts\" \"mcp/*.test.ts\"",
+    "flows": "node server/cli.ts",
     "typecheck": "tsc --noEmit && npm --prefix client run typecheck && npm --prefix mcp run typecheck",
     "dev": "concurrently -k -n server,client,mcp -c blue,green,magenta \"npm run dev:server\" \"npm run dev:client\" \"npm run dev:mcp\"",
     "dev:server": "PORT=7620 node --watch server/index.ts",

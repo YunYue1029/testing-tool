@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { VAR_RE } from '../util.ts';
+import { VAR_RE, isDynamicVar } from '../util.ts';
 import type { Vars } from '../types.ts';
 
 // Input with {{var}} highlighting. The field itself keeps a transparent
@@ -63,8 +63,12 @@ export default function VarField({
       const r = s.getBoundingClientRect();
       if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
         const name = (s as HTMLElement).dataset.name!;
-        const defined = Object.prototype.hasOwnProperty.call(vars, name);
-        setTip({ x: r.left, y: r.bottom + 6, name, defined, value: vars[name] });
+        const own = Object.prototype.hasOwnProperty.call(vars, name);
+        const defined = own || isDynamicVar(name);
+        setTip({
+          x: r.left, y: r.bottom + 6, name, defined,
+          value: own ? vars[name] : defined ? 'generated fresh on every send' : undefined,
+        });
         return;
       }
     }
@@ -78,7 +82,7 @@ export default function VarField({
           ? (
             <span
               key={i}
-              className={`var-tok ${Object.prototype.hasOwnProperty.call(vars, p.name) ? 'hit' : 'miss'}`}
+              className={`var-tok ${Object.prototype.hasOwnProperty.call(vars, p.name) || isDynamicVar(p.name) ? 'hit' : 'miss'}`}
               data-name={p.name}
             >
               {p.text}

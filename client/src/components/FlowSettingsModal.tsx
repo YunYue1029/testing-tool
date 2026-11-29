@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import RequestVarsEditor from './RequestVarsEditor.tsx';
+import HelpTip from './HelpTip.tsx';
 import { fitToContent } from '../util.ts';
 import type { Environment, Flow, FlowShell, Vars } from '../types.ts';
 
@@ -93,6 +94,20 @@ export default function FlowSettingsModal({
             </>
           )}
         />
+
+        <label className="check-row">
+          <input
+            type="checkbox"
+            checked={!!flow.cookieJar}
+            onChange={(e) => onChange({ ...flow, cookieJar: e.target.checked || undefined })}
+          />
+          Keep cookies between steps
+          <HelpTip>
+            Each step sends the cookies earlier steps were given by the same host, the way a
+            browser would — a session-cookie login then carries through the run. A Cookie
+            header the step sets itself still wins.
+          </HelpTip>
+        </label>
 
         {hasShellStep && (
           <>

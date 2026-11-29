@@ -9,7 +9,7 @@ import vm from 'node:vm';
 import { files, environments } from './store.ts';
 import { runCommand, CommandError, clampTimeout } from './shell.ts';
 import {
-  substitute, rowsToObject, buildUrl, composeUrl, requestAuthHeader,
+  substitute, rowsToObject, buildUrl, composeUrl, requestAuthHeader, authValue,
   applyCollectionBaseUrl, envVars, requestVars, DEFAULT_BASE_URL,
 } from './resolve.ts';
 import type {
@@ -65,6 +65,39 @@ interface PerformSendArgs {
   body?: string;
   form?: SentFormRow[];
   timeout?: number;
+  // false answers with the 3xx itself instead of the page it points at.
+  followRedirects?: boolean;
+}
+
+// The cookies a run has been given, per host, sent back the way a browser
+// would so a session-cookie login carries through the steps after it. Kept
+// deliberately simple — a host's cookies go to every path on it, and a cookie
+// set to the empty value (how a logout clears one) is dropped. A Cookie header
+// the step sets itself always wins.
+class CookieJar {
+  private byHost = new Map<string, Map<string, string>>();
+
+  private static host(url: string): string | null {
+    try { return new URL(url).hostname.toLowerCase(); } catch { return null; }
+  }
+
+  header(url: string): string | undefined {
+    const h = CookieJar.host(url);
+    const jar = h ? this.byHost.get(h) : undefined;
+    if (!jar || !jar.size) return undefined;
+    return [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
+  }
+
+  store(url: string, cookies: Record<string, string> | undefined): void {
+    const h = CookieJar.host(url);
+    if (!h || !cookies) return;
+    let jar = this.byHost.get(h);
+    if (!jar) { jar = new Map(); this.byHost.set(h, jar); }
+    for (const [k, v] of Object.entries(cookies)) {
+      if (v === '') jar.delete(k);
+      else jar.set(k, v);
+    }
+  }
 }
 
 // Perform one HTTP call, on a url that is already resolved. Nothing outside
@@ -72,7 +105,7 @@ interface PerformSendArgs {
 // been through resolve.ts. `abortSignal` lets a caller (the request handler)
 // drop the upstream call when whoever asked for it has gone away.
 async function performSend(
-  { method = 'GET', url, headers = {}, body, form, timeout }: PerformSendArgs,
+  { method = 'GET', url, headers = {}, body, form, timeout, followRedirects = true }: PerformSendArgs,
   abortSignal?: AbortSignal,
 ): Promise<HttpResponse> {
   if (!url || !/^https?:\/\//i.test(url)) {
@@ -126,6 +159,9 @@ async function performSend(
       method: method.toUpperCase(),
       headers: outHeaders,
       body: hasBody ? outBody : undefined,
+      // Node's fetch hands back the real 3xx under 'manual' (a browser's would
+      // be opaque), status and Location included.
+      redirect: followRedirects ? 'follow' : 'manual',
       signal: AbortSignal.any(signals),
     });
     // The body streams in after the headers under the same signal, so giving
@@ -208,6 +244,11 @@ async function performSend(
   };
 }
 
+// How much of what a script prints is kept: enough to debug it, bounded so a
+// loop that logs cannot bloat the report.
+const MAX_LOG_LINES = 200;
+const MAX_LOG_CHARS = 2000;
+
 export interface RunScriptOptions {
   getVar: (k: string) => string | undefined;
   setVar: (k: string, v: string) => void;
@@ -254,11 +295,24 @@ function runScript(
     },
   };
 
+  // What the script prints, kept for the report — the only way to see what a
+  // script saw when it fails. Bounded, since a loop that logs is still a loop.
+  const logs: string[] = [];
+  const log = (...args: unknown[]) => {
+    if (logs.length >= MAX_LOG_LINES) return;
+    const line = args.map((a) => {
+      if (typeof a === 'string') return a;
+      try { return JSON.stringify(a) ?? String(a); } catch { return String(a); }
+    }).join(' ');
+    logs.push(line.length > MAX_LOG_CHARS ? `${line.slice(0, MAX_LOG_CHARS)}…` : line);
+  };
+  const withLogs = (r: ScriptResult): ScriptResult => (logs.length ? { ...r, logs } : r);
+
   const context = vm.createContext({
     res: resApi,
     env: envApi,
     JSON,
-    console: { log: () => {} },
+    console: { log, info: log, warn: log, error: log, debug: log },
     ...(checks ? {
       expect: (cond: unknown, message?: string) => {
         checks.push({ ok: !!cond, detail: message || 'expect(…)' });
@@ -270,13 +324,13 @@ function runScript(
     // Wrapped in a function so `return` works in a script, matching what the
     // browser's `new Function` allowed.
     vm.runInContext(`(function(){\n${src}\n})()`, context, { timeout: timeoutMs });
-    return { ran: true };
+    return withLogs({ ran: true });
   } catch (err) {
     const e = err as NodeJS.ErrnoException;
     const msg = e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
       ? `Script did not finish within ${timeoutMs / 1000}s — check for an endless loop.`
       : (e.message || String(err));
-    return { ran: true, error: msg };
+    return withLogs({ ran: true, error: msg });
   }
 }
 
@@ -304,7 +358,7 @@ function buildRequest(
   // token's user.
   const ah = requestAuthHeader(collection, request);
   if (ah && !Object.keys(headers).some((k) => k.toLowerCase() === ah.name.toLowerCase())) {
-    headers[ah.name] = substitute(ah.value, vars);
+    headers[ah.name] = authValue(ah, vars);
   }
 
   let body: string | undefined;
@@ -316,6 +370,18 @@ function buildRequest(
         ? { key: substitute(r.key, vars), type: 'file', fileId: r.fileId }
         : { key: substitute(r.key, vars), type: 'text', value: substitute(r.value || '', vars) }))
       .filter((r) => r.type !== 'file' || r.fileId);
+  } else if (request.bodyType === 'urlencoded') {
+    // The form's text rows, as a browser submits a plain <form>. A file row has
+    // no meaning here and is left out.
+    const params = new URLSearchParams();
+    for (const r of request.form || []) {
+      if (r.enabled === false || !r.key || r.type === 'file') continue;
+      params.append(substitute(r.key, vars), substitute(r.value || '', vars));
+    }
+    body = params.toString();
+    if (!Object.keys(headers).some((k) => k.toLowerCase() === 'content-type')) {
+      headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
   } else if (request.bodyType && request.bodyType !== 'none') {
     const active = (request.bodies || []).find((b) => b.id === request.activeBodyId)
       || (request.bodies || [])[0];
@@ -442,7 +508,11 @@ async function runOwnScript(
   const saved = await persistScriptVars(result, changes, env, onSetVar);
   return {
     script: result.ran
-      ? { ...(saved ? { saved } : {}), ...(result.error ? { error: result.error } : {}) }
+      ? {
+        ...(saved ? { saved } : {}),
+        ...(result.error ? { error: result.error } : {}),
+        ...(result.logs ? { logs: result.logs } : {}),
+      }
       : undefined,
     vars: changes,
   };
@@ -565,13 +635,15 @@ export interface RunRequestArgs {
   // Where env.set() writes. Defaults to persisting into the active
   // environment, which is what a plain run from the app or MCP means.
   onSetVar?: SetVar;
+  // A flow's cookies, sent with this request and topped up from its answer.
+  cookieJar?: CookieJar;
 }
 
 // Run one request end to end. Returns what was sent, what came back, and what
 // the script did.
 async function runRequest({
   collection, request, environmentId, environment, vars: extraVars, overrides, timeout,
-  abortSignal, onSetVar,
+  abortSignal, onSetVar, cookieJar,
 }: RunRequestArgs): Promise<HttpRunResult> {
   // The request's own values sit between the environment and whatever the
   // caller passes: they beat the environment (that is the point of keeping an
@@ -585,9 +657,16 @@ async function runRequest({
     vars: extraVars,
   });
   const sent = buildRequest(collection, request, vars, overrides);
+  const jarCookie = cookieJar && cookieJar.header(sent.url);
+  if (jarCookie && !Object.keys(sent.headers).some((k) => k.toLowerCase() === 'cookie')) {
+    sent.headers.Cookie = jarCookie;
+  }
   let response: HttpResponse;
   try {
-    response = await performSend({ ...sent, timeout }, abortSignal);
+    response = await performSend({
+      ...sent, timeout, followRedirects: request.followRedirects !== false,
+    }, abortSignal);
+    if (cookieJar) cookieJar.store(sent.url, response.cookies);
   } catch (err) {
     // A refused connection or a timeout is exactly when what went out matters,
     // and there is no response to hang it off — so the error carries it, and a
@@ -616,5 +695,5 @@ async function runRequest({
 
 export {
   SendError, cancelledSend, runScript, buildRequest, baseVars, findEnvironment, resolveVars,
-  runRequest, runShellRequest, shellScriptBindings,
+  runRequest, runShellRequest, shellScriptBindings, CookieJar,
 };

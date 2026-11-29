@@ -13,8 +13,44 @@ import type {
   Row, RunnableRequest, Vars,
 } from './types.ts';
 
-// Matches {{var}} tokens; group 1 is the variable name.
-const VAR_RE = /\{\{\s*([\w.-]+)\s*\}\}/g;
+// Matches {{var}} tokens; group 1 is the variable name. A leading $ marks a
+// dynamic one ({{$uuid}}), generated fresh each time it is sent.
+const VAR_RE = /\{\{\s*(\$?[\w.-]+)\s*\}\}/g;
+
+// Random bytes from Web Crypto, which node and every browser provide —
+// getRandomValues works outside a secure context too, unlike randomUUID.
+function randomHex(bytes: number): string {
+  const buf = new Uint8Array(bytes);
+  globalThis.crypto.getRandomValues(buf);
+  return [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function uuid(): string {
+  const h = randomHex(16).split('');
+  h[12] = '4'; // version 4
+  h[16] = '89ab'[parseInt(h[16]!, 16) & 3]!; // RFC 4122 variant
+  const x = h.join('');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+
+// Values made up at send time, for test data that must not collide with the
+// last run's: a create-user flow needs an email nobody has registered yet.
+// Each occurrence is a new value — capture one with an extraction when a later
+// step has to see the same one.
+const DYNAMIC_VARS: Record<string, () => string> = {
+  $uuid: uuid,
+  $timestamp: () => String(Math.floor(Date.now() / 1000)),
+  $isoTimestamp: () => new Date().toISOString(),
+  $randomInt: () => String(parseInt(randomHex(4), 16) % 1000000),
+  $randomEmail: () => `user_${randomHex(5)}@example.com`,
+  // The names a Postman export uses for the same thing.
+  $guid: uuid,
+  $randomUUID: uuid,
+};
+
+function isDynamicVar(name: string): boolean {
+  return Object.prototype.hasOwnProperty.call(DYNAMIC_VARS, name);
+}
 
 // Shared default for {{base_url}} when no environment defines it — the API
 // under test, assumed to be on this machine's port 8000.
@@ -27,9 +63,10 @@ function substitute(str: string, vars: Vars): string;
 function substitute(str: string | null | undefined, vars: Vars): string | null | undefined;
 function substitute(str: string | null | undefined, vars: Vars): string | null | undefined {
   if (str == null) return str;
-  return String(str).replace(VAR_RE, (m, key: string) =>
-    Object.prototype.hasOwnProperty.call(vars, key) ? vars[key]! : m
-  );
+  return String(str).replace(VAR_RE, (m, key: string) => {
+    if (Object.prototype.hasOwnProperty.call(vars, key)) return vars[key]!;
+    return isDynamicVar(key) ? DYNAMIC_VARS[key]!() : m;
+  });
 }
 
 // Convert an array of {key,value,enabled} rows into an object of enabled entries.
@@ -166,9 +203,31 @@ function authHeader(auth: CollectionAuth | Auth | null | undefined): HeaderPair 
       if (!name || !value.trim()) return null;
       return { name, value };
     }
+    case 'basic': {
+      const username = auth.username || '';
+      const password = auth.password || '';
+      if (!username.trim() && !password.trim()) return null;
+      return { name: 'Authorization', value: `${username}:${password}`, scheme: 'basic' };
+    }
     default:
       return null;
   }
+}
+
+// UTF-8 then base64, in the browser and in node alike (btoa alone takes only
+// Latin-1, and a password may well not be).
+function base64(text: string): string {
+  let bin = '';
+  for (const b of new TextEncoder().encode(text)) bin += String.fromCharCode(b);
+  return btoa(bin);
+}
+
+// The header value an auth setting sends, with {{vars}} filled in. Basic is
+// encoded only after substitution — encoding the template would send the
+// braces.
+function authValue(pair: HeaderPair, vars: Vars): string {
+  const value = substitute(pair.value, vars);
+  return pair.scheme === 'basic' ? `Basic ${base64(value)}` : value;
 }
 
 // Which of the two auth settings a request runs under.
@@ -192,6 +251,12 @@ function requestAuthHeader(
   if (type === 'none') return null;
   if (type === 'inherit') return authHeader(collection && collection.auth);
   return authHeader('auth' in request ? request.auth : null);
+}
+
+// Whether a request's own auth type is one that sends something itself, as
+// opposed to inheriting or opting out.
+function ownsAuth(type: AuthType): boolean {
+  return type === 'bearer' || type === 'apikey' || type === 'basic';
 }
 
 // Override {{base_url}} with the collection's own baseUrl, when set. The
@@ -240,8 +305,8 @@ function envVars(
 }
 
 export {
-  VAR_RE, DEFAULT_BASE_URL, substitute, rowsToObject, requestVars, collapseSlashes,
-  folderChain, folderPath, folderWithDescendants, dyUrl, composeUrl, buildUrl, authHeader,
-  requestAuthType, requestAuthHeader, applyCollectionBaseUrl, collectionUrlVar, baseUrlVar,
-  envVars,
+  VAR_RE, DEFAULT_BASE_URL, DYNAMIC_VARS, isDynamicVar, substitute, rowsToObject, requestVars,
+  collapseSlashes, folderChain, folderPath, folderWithDescendants, dyUrl, composeUrl, buildUrl,
+  authHeader, authValue, ownsAuth, requestAuthType, requestAuthHeader, applyCollectionBaseUrl,
+  collectionUrlVar, baseUrlVar, envVars,
 };

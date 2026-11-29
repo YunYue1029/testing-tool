@@ -10,6 +10,8 @@ import FlowReportModal from './FlowReportModal.tsx';
 import FlowReportDoc from './FlowReportDoc.tsx';
 import type { ReportDetail } from '../report.ts';
 import FlowSettingsModal from './FlowSettingsModal.tsx';
+import RunHistoryModal from './RunHistoryModal.tsx';
+import { ScriptLogs } from './ResponsePanel.tsx';
 import {
   newId, prettify, isJsonText, fmtSize, emptyInlineRequest, flowUsedVarNames,
   applyCollectionBaseUrl, buildUrl, composeUrl, requestVars, substitute,
@@ -32,6 +34,8 @@ interface FlowPanelProps {
   running: boolean;
   runningStep: string | null;
   report: RunReport | null;
+  // Put a past run's report on the flow, from its history.
+  onShowReport: (report: RunReport) => void;
   // Which environment the run resolved its {{vars}} against. Only the printed
   // report asks — a reader who was not here cannot tell staging from local.
   environmentName: string | null;
@@ -147,6 +151,11 @@ function StepShellOutput({ rep }: { rep: StepReport }) {
       {rep.freshShell && (
         <p className="hint">Ran in a new shell — the one the earlier steps shared had gone.</p>
       )}
+      {rep.attempts && <p className="hint">Took {rep.attempts} attempts.</p>}
+      {rep.script && rep.script.error && (
+        <div className="step-checks"><div className="err">✗ script: {rep.script.error}</div></div>
+      )}
+      <ScriptLogs logs={rep.script && rep.script.logs} />
       <ShellOutputView
         stdout={stdout}
         stderr={stderr}
@@ -177,6 +186,7 @@ function StepResponse({ rep }: { rep: StepReport }) {
         <span className={`status ${statusClass(rep.status)}`}>{rep.status} {rep.statusText}</span>
         <span className="meta-item">{rep.timeMs} ms</span>
         <span className="meta-item">{fmtSize(res.size)}</span>
+        {rep.attempts && <span className="meta-item">attempt {rep.attempts}</span>}
       </div>
 
       {/* Every assertion, not only the broken ones: on a passing step this is
@@ -191,6 +201,7 @@ function StepResponse({ rep }: { rep: StepReport }) {
       {rep.script && rep.script.error && (
         <div className="step-checks"><div className="err">✗ script: {rep.script.error}</div></div>
       )}
+      <ScriptLogs logs={rep.script && rep.script.logs} />
       {rep.extracted && Object.keys(rep.extracted).length > 0 && (
         <div className="step-extracted">
           captured {Object.entries(rep.extracted).map(([k, v]) => `${k} = ${v}`).join(', ')}
@@ -233,6 +244,7 @@ function pdfName(name: string): string {
 // hands to the next and the checks on what came back.
 export default function FlowPanel({
   flow, collections, onChange, onRun, onRunStep, onStop, onClearReport, onDelete, running, runningStep, report,
+  onShowReport,
   environmentName, envVars, environments, activeEnvId,
 }: FlowPanelProps) {
   const [openStep, setOpenStep] = useState<string | null>(null); // step id whose detail is expanded
@@ -253,6 +265,7 @@ export default function FlowPanel({
   // that straight into the browser's downloads. No print dialog, no filename to
   // type, no folder to choose.
   const [exporting, setExporting] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [capturing, setCapturing] = useState<{ reveal: boolean; detail: ReportDetail } | null>(null);
   // From an effect, not the click: the portal mounts the document this render,
   // and html2pdf can only read it once it is actually in the page.
@@ -530,6 +543,7 @@ export default function FlowPanel({
     >
       {rep.skipped ? 'skipped' : rep.shell ? `exit ${rep.exitCode}` : rep.status}
       {rep.timeMs != null && ` · ${rep.timeMs}ms`}
+      {rep.attempts && ` · ${rep.attempts} tries`}
     </span>
   );
 
@@ -562,6 +576,9 @@ export default function FlowPanel({
                 lie. A flow with no steps passes vacuously, and says so. */}
             {report.stopped
               ? '■ Stopped before it finished'
+              : report.past
+              ? `${report.ok ? '✓ Passed' : '✗ Failed'} — run of ${
+                report.startedAt ? new Date(report.startedAt).toLocaleString() : 'earlier'}`
               : report.oneStep
               ? `${report.ok ? '✓' : '✗'} Step ${
                 flow.steps.findIndex((s) => s.id === report.oneStep) + 1} ${report.ok ? 'passed' : 'failed'} — run on its own`
@@ -592,6 +609,12 @@ export default function FlowPanel({
             >Clear</button>
           </>
         )}
+        <button
+          className="btn-secondary report-act"
+          title="The last runs of this flow"
+          onClick={() => setHistoryOpen(true)}
+          disabled={running || !!runningStep}
+        >History</button>
         {running || runningStep ? (
           <button className="btn-cancel" onClick={onStop} title="Stop this run before the next step">
             Stop
@@ -631,6 +654,14 @@ export default function FlowPanel({
           envVars={envVars}
           usedVars={usedVars}
           hasShellStep={hasShellStep}
+        />
+      )}
+
+      {historyOpen && (
+        <RunHistoryModal
+          flowId={flow.id}
+          onClose={() => setHistoryOpen(false)}
+          onPick={(r) => { setHistoryOpen(false); onShowReport({ ...r, past: true }); }}
         />
       )}
 

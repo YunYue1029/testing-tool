@@ -3,6 +3,7 @@ import { RequestOptions } from './AddStepModal.tsx';
 import RequestAuthEditor from './RequestAuthEditor.tsx';
 import KeyValueEditor from './KeyValueEditor.tsx';
 import CodeEditor from './CodeEditor.tsx';
+import HelpTip from './HelpTip.tsx';
 import useRowList from '../useRowList.ts';
 import {
   emptyInlineRequest, METHODS, fitToContent, isShellTest, copyableBody, withBodyOverride,
@@ -27,7 +28,10 @@ const SHELL_SOURCES = ['exit_code', 'stdout', 'stderr', 'time'];
 // Sources that are a single value rather than a document, so there is nothing
 // for a path to dig into.
 const PATHLESS = ['status', 'time', 'exit_code'];
-const OPS = ['eq', 'neq', 'exists', 'missing', 'contains', 'matches', 'lt', 'gt'];
+const OPS = [
+  'eq', 'neq', 'exists', 'missing', 'contains', 'not_contains', 'matches',
+  'lt', 'gt', 'lte', 'gte', 'type',
+];
 const NO_VALUE = ['exists', 'missing'];
 const BODY_TYPES = ['none', 'json', 'text'];
 
@@ -282,6 +286,54 @@ export default function StepEditModal(
               onChange={(e) => set({ always: e.target.checked })}
             /> always run (teardown)
           </label>
+          <label className="step-retry">
+            retry
+            <input
+              type="number"
+              min="0"
+              max="100"
+              value={step.retry ? step.retry.times : ''}
+              placeholder="0"
+              onChange={(e) => {
+                const times = Math.floor(Number(e.target.value));
+                set({
+                  retry: times > 0
+                    ? { times, intervalMs: step.retry ? step.retry.intervalMs : 1000 }
+                    : undefined,
+                });
+              }}
+            />
+            × every
+            <input
+              type="number"
+              min="0"
+              step="100"
+              value={step.retry ? step.retry.intervalMs : ''}
+              placeholder="1000"
+              disabled={!step.retry}
+              onChange={(e) => step.retry && set({
+                retry: { ...step.retry, intervalMs: Math.max(0, Number(e.target.value) || 0) },
+              })}
+            />
+            ms
+            <HelpTip>
+              A failing step is tried again this many more times before it counts as failed —
+              for what only becomes true after a while, like a job finishing.
+            </HelpTip>
+          </label>
+          {!shell && (
+            <label className="step-retry">
+              timeout
+              <input
+                type="number"
+                min="0"
+                value={step.timeout || ''}
+                placeholder="30000"
+                onChange={(e) => set({ timeout: Number(e.target.value) || undefined })}
+              />
+              ms
+            </label>
+          )}
         </div>
 
         {inline && (
@@ -296,6 +348,19 @@ export default function StepEditModal(
               collectionName={(collections.find((c) => c.id === step.collectionId) || {}).name}
               onChange={(auth) => setInline({ auth })}
             />
+
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={req.followRedirects !== false}
+                onChange={(e) => setInline({ followRedirects: e.target.checked ? undefined : false })}
+              />
+              Follow redirects
+              <HelpTip>
+                Unchecked, a 3xx is the answer itself — assert on its status and{' '}
+                <code>location</code> header.
+              </HelpTip>
+            </label>
 
             <div className="field-label">Headers</div>
             <KeyValueEditor

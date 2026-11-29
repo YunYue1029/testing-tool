@@ -6,6 +6,7 @@
 import { collections, environments } from './store.ts';
 import {
   runRequest, runScript, baseVars, findEnvironment, SendError, cancelledSend, shellScriptBindings,
+  CookieJar,
 } from './runner.ts';
 import { runCommand, CommandError, ShellSession, SESSIONS_SUPPORTED } from './shell.ts';
 import { substitute, requestVars } from './resolve.ts';
@@ -13,17 +14,65 @@ import type {
   Assertion, AssertionResult, Collection, CommandResult, Condition, Environment, Flow,
   FlowReport, HttpResponse, HttpRunResult, InlineRequest, ResponseSnapshot,
   RunnableHttpRequest, RunnableRequest, ScriptResponse, SentRequest, SentSnapshot, ScriptReport,
-  ShellRequest, Step, StepReport, ValueSource, Vars,
+  ShellRequest, Step, StepReport, SuiteReport, ValueSource, Vars,
 } from './types.ts';
 
-// Read a value out of a dotted path: "data.items.0.id". Deliberately not full
-// JSONPath — this covers what REST responses actually need.
+// One step of a path: a key (an array index when it is a number, counted from
+// the end when negative), or a filter picking the first array element whose
+// field holds a value.
+type PathToken = { key: string } | { where: string; is: string };
+
+function unquote(s: string): string {
+  const m = /^(['"])(.*)\1$/.exec(s);
+  return m ? m[2]! : s;
+}
+
+// "data.items[0].id", "data.items.-1", "data.items[id=7].name" — dots between
+// keys, brackets for an index or a filter. A bracket with no closing one is
+// read as part of the key, which is what it was before brackets meant anything.
+function pathTokens(path: string): PathToken[] {
+  const out: PathToken[] = [];
+  let buf = '';
+  const flush = () => { if (buf) out.push({ key: buf }); buf = ''; };
+  for (let i = 0; i < path.length; i += 1) {
+    const c = path[i]!;
+    if (c === '.') { flush(); continue; }
+    if (c === '[') {
+      const end = path.indexOf(']', i);
+      if (end < 0) { buf += path.slice(i); break; }
+      flush();
+      const inner = path.slice(i + 1, end).trim();
+      const eq = inner.indexOf('=');
+      out.push(eq >= 0
+        ? { where: inner.slice(0, eq).trim(), is: unquote(inner.slice(eq + 1).trim()) }
+        : { key: unquote(inner) });
+      i = end;
+      continue;
+    }
+    buf += c;
+  }
+  flush();
+  return out;
+}
+
+// Read a value out of a path. Deliberately not full JSONPath — this covers
+// what REST responses actually need: a field, an element by position, and the
+// element a test just created, found by its id rather than by where it landed.
 function valueAt(obj: unknown, path: string | undefined): unknown {
   if (!path) return obj;
   let cur: unknown = obj;
-  for (const key of String(path).split('.')) {
+  for (const t of pathTokens(String(path))) {
     if (cur == null) return undefined;
-    cur = (cur as Record<string, unknown>)[key];
+    if ('where' in t) {
+      if (!Array.isArray(cur)) return undefined;
+      cur = cur.find((el) => looseEq(valueAt(el, t.where), t.is));
+      continue;
+    }
+    if (Array.isArray(cur) && /^-\d+$/.test(t.key)) {
+      cur = cur[cur.length + Number(t.key)];
+      continue;
+    }
+    cur = (cur as Record<string, unknown>)[t.key];
   }
   return cur;
 }
@@ -66,11 +115,82 @@ function describe(v: unknown): string {
 }
 
 // Compare loosely on purpose: a JSON body gives numbers, an assertion typed in
-// a form gives strings, and "201" should match 201.
+// a form gives strings, and "201" should match 201. An object or array never
+// equals a plain value — its text is "[object Object]", which is nobody's
+// expected value.
 function looseEq(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a == null || b == null) return false;
+  if (typeof a === 'object' || typeof b === 'object') return false;
   return String(a) === String(b);
+}
+
+const isObj = (v: unknown): v is object => v !== null && typeof v === 'object';
+
+// A value as text: an object or array as its JSON, anything else as itself.
+function asText(v: unknown): string {
+  if (v == null) return '';
+  return isObj(v) ? JSON.stringify(v) : String(v);
+}
+
+// The expected value as the JSON it was typed as — `{"id": 7}`, `[1, 2]` — or
+// undefined when it is not JSON. Only an object or array counts: "7" stays the
+// string a form gave, which looseEq already matches against 7.
+function asJson(v: unknown): unknown {
+  if (isObj(v)) return v;
+  if (typeof v !== 'string' || !/^\s*[[{]/.test(v)) return undefined;
+  try { return JSON.parse(v); } catch { return undefined; }
+}
+
+// Same structure, leaves compared loosely.
+function deepEq(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length
+      && a.every((x, i) => deepEq(x, b[i]));
+  }
+  if (isObj(a) || isObj(b)) {
+    if (!isObj(a) || !isObj(b)) return false;
+    const ka = Object.keys(a);
+    const kb = Object.keys(b);
+    return ka.length === kb.length
+      && ka.every((k) => deepEq((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k]));
+  }
+  return looseEq(a, b);
+}
+
+// Every field `part` names holds in `whole` — the shape "contains" means for a
+// record: {"id": 7} is in any item whose id is 7, whatever else it carries.
+function subset(part: unknown, whole: unknown): boolean {
+  if (isObj(part) && !Array.isArray(part)) {
+    return isObj(whole) && !Array.isArray(whole)
+      && Object.entries(part).every(([k, v]) => subset(v, (whole as Record<string, unknown>)[k]));
+  }
+  return deepEq(part, whole);
+}
+
+// An array contains an element (a record matching by subset); an object
+// contains a sub-record; text contains text.
+function contains(actual: unknown, expected: unknown): boolean {
+  const json = asJson(expected);
+  if (Array.isArray(actual)) {
+    return actual.some((el) => (json !== undefined ? subset(json, el) : looseEq(el, expected)));
+  }
+  if (isObj(actual) && json !== undefined) return subset(json, actual);
+  return asText(actual).includes(asText(expected));
+}
+
+function typeName(v: unknown): string {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'array';
+  return typeof v;
+}
+
+// Numbers on both sides, or no verdict at all — NaN compares false either way,
+// and saying so beats reading "abc" lt 5 as a pass.
+function numeric(a: unknown, b: unknown, test: (x: number, y: number) => boolean): boolean {
+  const x = Number(a);
+  const y = Number(b);
+  return asText(a) !== '' && asText(b) !== '' && !Number.isNaN(x) && !Number.isNaN(y) && test(x, y);
 }
 
 // An assertion row nobody filled in: no path, no expected value, and an
@@ -107,20 +227,32 @@ function unmetCondition(when: Condition[] | undefined, vars: Vars): string | nul
 function compare(actual: unknown, a: Assertion, vars: Vars, where: string): AssertionResult {
   const expected = typeof a.value === 'string' ? substitute(a.value, vars) : a.value;
 
+  // An object or array is compared as the JSON it is: against a typed-in
+  // `{"id": 7}` structurally, against anything else as its text.
+  const equal = (): boolean => {
+    if (!isObj(actual)) return looseEq(actual, expected);
+    const json = asJson(expected);
+    return json !== undefined ? deepEq(actual, json) : asText(actual) === asText(expected);
+  };
+
   let ok: boolean;
   switch (a.op) {
     case 'exists': ok = actual !== undefined && actual !== null; break;
     case 'missing': ok = actual === undefined || actual === null; break;
-    case 'neq': ok = !looseEq(actual, expected); break;
-    case 'contains': ok = String(actual ?? '').includes(String(expected ?? '')); break;
+    case 'neq': ok = !equal(); break;
+    case 'contains': ok = contains(actual, expected); break;
+    case 'not_contains': ok = !contains(actual, expected); break;
     case 'matches':
-      try { ok = new RegExp(String(expected)).test(String(actual ?? '')); }
+      try { ok = new RegExp(String(expected)).test(asText(actual)); }
       catch { return { ok: false, detail: `${where}: invalid regex ${describe(expected)}` }; }
       break;
-    case 'lt': ok = Number(actual) < Number(expected); break;
-    case 'gt': ok = Number(actual) > Number(expected); break;
+    case 'lt': ok = numeric(actual, expected, (x, y) => x < y); break;
+    case 'gt': ok = numeric(actual, expected, (x, y) => x > y); break;
+    case 'lte': ok = numeric(actual, expected, (x, y) => x <= y); break;
+    case 'gte': ok = numeric(actual, expected, (x, y) => x >= y); break;
+    case 'type': ok = typeName(actual) === String(expected ?? '').trim().toLowerCase(); break;
     case 'eq':
-    default: ok = looseEq(actual, expected); break;
+    default: ok = equal(); break;
   }
 
   const op = a.op || 'eq';
@@ -210,6 +342,10 @@ function commandReads(result: CommandResult): Reads {
 interface CheckStepArgs {
   step: Step;
   runVars: Vars;
+  // What the run reads beneath its own values — the environment, a saved
+  // test's own vars — so `{{admin_email}}` in an assertion resolves the way it
+  // does in the request it checks. Never written to.
+  baseVars: Vars;
   reads: Reads;
   // Scripts in the order they run; the first failure is the one reported,
   // since after it what the next one was checking is anyone's guess.
@@ -225,39 +361,53 @@ interface StepChecks {
   script?: ScriptReport;
 }
 
+// What a script report says, or nothing when it has nothing to say.
+function scriptReport(error: string | undefined, logs: string[]): ScriptReport | undefined {
+  if (!error && !logs.length) return undefined;
+  return { ...(error ? { error } : {}), ...(logs.length ? { logs } : {}) };
+}
+
 // What a step does with what its run produced, whichever kind of run it was:
 // extractions first, so the assertions and scripts both see them; then the
 // declarative checks; then each script, for what those cannot express.
-function checkStep({ step, runVars, reads, scripts, response, extra }: CheckStepArgs): StepChecks {
+function checkStep({
+  step, runVars, baseVars: under, reads, scripts, response, extra,
+}: CheckStepArgs): StepChecks {
+  const all = (): Vars => ({ ...under, ...runVars });
   const extracted: Vars = {};
   for (const e of step.extract || []) {
     if (!e || !e.var) continue;
-    const v = reads.read(e.from, e.path);
-    runVars[e.var] = v == null ? '' : String(v);
+    const v = reads.read(e.from, e.path && substitute(e.path, all()));
+    // An object or array is captured as its JSON, so it can be sent on as a
+    // body or matched against later — its String() is "[object Object]".
+    runVars[e.var] = asText(v);
     extracted[e.var] = runVars[e.var];
   }
 
+  const vars = all();
   const assertions = (step.assert || [])
     .filter((a) => a && a.source && !pristineAssertion(a))
-    .map((a) => reads.evaluate(a, runVars));
+    .map((a) => reads.evaluate({ ...a, path: a.path && substitute(a.path, vars) }, vars));
   const implied = reads.implied ? reads.implied(step) : null;
   if (implied) assertions.push(implied);
 
-  let script: ScriptReport | undefined;
+  let error: string | undefined;
+  const logs: string[] = [];
   for (const src of scripts) {
     if (!(src || '').trim()) continue;
     const checks: AssertionResult[] = [];
     const r = runScript(src, response, {
-      getVar: (k) => runVars[k],
+      getVar: (k) => (k in runVars ? runVars[k] : under[k]),
       setVar: (k, v) => { runVars[k] = v; },
       checks,
       extra,
     });
     assertions.push(...checks);
-    if (r.error) { script = { error: r.error }; break; }
+    logs.push(...(r.logs || []));
+    if (r.error) { error = r.error; break; }
   }
 
-  return { extracted, assertions, script };
+  return { extracted, assertions, script: scriptReport(error, logs) };
 }
 
 // How much of a response body travels back in the report. Generous enough to
@@ -325,6 +475,7 @@ function inlineToRequest(r: InlineRequest): RunnableHttpRequest {
     // Absent on steps saved before a step could say — and absent means the
     // collection's, which is what they did.
     auth: r.auth,
+    followRedirects: r.followRedirects,
     script: '',
   };
 }
@@ -411,6 +562,8 @@ interface RunShellStepArgs {
   base: Pick<StepReport, 'id' | 'name' | 'always'>;
   runVars: Vars;
   vars: Vars;
+  // `vars` without what the run captured: what a check reads beneath it.
+  baseVars: Vars;
   abortSignal?: AbortSignal;
   session: ShellSession | null;
   baseCwd?: string;
@@ -421,7 +574,7 @@ interface RunShellStepArgs {
 // only what they read changes — so a flow still reads as one sequence whether a
 // given step proves its point over HTTP or at a shell.
 async function runShellStep({
-  step, spec, base, runVars, vars, abortSignal, session, baseCwd,
+  step, spec, base, runVars, vars, baseVars: under, abortSignal, session, baseCwd,
 }: RunShellStepArgs): Promise<StepReport> {
   // The command is substituted like any other field, which is the whole point:
   // the id the previous step's response gave up is what this one goes looking
@@ -476,13 +629,14 @@ async function runShellStep({
   const { extracted, assertions, script } = checkStep({
     step,
     runVars,
+    baseVars: under,
     reads: commandReads(result),
     scripts: spec.scripts,
     response: bindings.response,
     extra: bindings.extra,
   });
 
-  const ok = assertions.every((a) => a.ok) && !script;
+  const ok = assertions.every((a) => a.ok) && !(script && script.error);
   return {
     ...base,
     ok,
@@ -513,12 +667,13 @@ interface RunHttpStepArgs {
   runVars: Vars;
   env: Environment | null;
   abortSignal?: AbortSignal;
+  cookieJar?: CookieJar;
 }
 
 // A step that sends a request — the saved one it points at, or the one typed
 // into it — and checks what came back.
 async function runHttpStep({
-  step, collection, request, base, runVars, env, abortSignal,
+  step, collection, request, base, runVars, env, abortSignal, cookieJar,
 }: RunHttpStepArgs): Promise<StepReport> {
   let out: HttpRunResult;
   const stepStarted = Date.now();
@@ -529,7 +684,9 @@ async function runHttpStep({
       environment: env,
       vars: runVars,
       overrides: step.overrides,
+      timeout: step.timeout,
       abortSignal,
+      cookieJar,
       // Keep env.set() from the request's own script inside the run. Reused
       // login requests already call it, and a flow wants the token without
       // the environment acquiring one.
@@ -555,15 +712,20 @@ async function runHttpStep({
   const checks = checkStep({
     step,
     runVars,
+    baseVars: { ...baseVars(env, collection), ...requestVars(request, env && env.id) },
     reads: responseReads(response),
     // The step's own script, for checks the declarative rules can't express.
     scripts: [step.script],
     response,
   });
-  // The request's own script failing is a step failure too.
-  const script = out.script && out.script.error ? { error: out.script.error } : checks.script;
+  // The request's own script failing is a step failure too, and what either
+  // script logged is read in the order the two ran.
+  const script = scriptReport(
+    (out.script && out.script.error) || (checks.script && checks.script.error),
+    [...((out.script && out.script.logs) || []), ...((checks.script && checks.script.logs) || [])],
+  );
 
-  const ok = checks.assertions.every((a) => a.ok) && !script;
+  const ok = checks.assertions.every((a) => a.ok) && !(script && script.error);
   return {
     ...base,
     ok,
@@ -594,6 +756,30 @@ function shellSessionFor(flow: Flow): ShellSession | null {
 export interface RunFlowOptions {
   environmentId?: string;
   abortSignal?: AbortSignal;
+  // Values the run starts with over the flow's own — what an earlier run
+  // captured, so one step can be tried again on its own with the ids the steps
+  // before it created.
+  vars?: Vars;
+}
+
+// Wait between a step's attempts, giving up the moment the run is stopped.
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) { reject(cancelledSend()); return; }
+    const onAbort = () => { clearTimeout(timer); reject(cancelledSend()); };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+// One try at a step, and whether trying again could change anything — a step
+// with no URL yet will have none on the next attempt either.
+interface Attempt {
+  entry: StepReport;
+  retryable: boolean;
 }
 
 // Run every step in order. Values captured by one step are visible to the next
@@ -602,7 +788,7 @@ export interface RunFlowOptions {
 // leave an id behind and two runs can't tread on each other.
 async function runFlow(
   flow: Flow,
-  { environmentId, abortSignal }: RunFlowOptions = {},
+  { environmentId, abortSignal, vars: seed }: RunFlowOptions = {},
 ): Promise<FlowReport> {
   // The caller's environment, else the one the flow is pinned to, else the
   // default — a run with none at all would resolve against nothing, and there
@@ -620,10 +806,13 @@ async function runFlow(
   // saved request's defaults, and a step that captures the same name wins
   // over them. A var's per-environment values are keyed by the environment's
   // id, whichever way it was named.
-  const runVars: Vars = requestVars(flow, env && env.id);
+  const runVars: Vars = { ...requestVars(flow, env && env.id), ...(seed || {}) };
   const started = Date.now();
   const steps: StepReport[] = [];
   const session = shellSessionFor(flow);
+  // Off unless the flow asks: a flow written before there was a jar may well
+  // check that a request without the session cookie is turned away.
+  const cookieJar = flow.cookieJar ? new CookieJar() : undefined;
   let failed = false;
 
   // The environment as a run reads it outside a request: under a command's
@@ -681,40 +870,48 @@ async function runFlow(
       // Either the command is typed into the step, or the step points at a
       // saved shell test — a command filed in a collection because more than
       // one flow needs it. Both run here, through the shell this run shares.
-      const runCommandStep = async (spec: ShellSpec): Promise<void> => {
-        const entry = await runShellStep({
+      const runCommandStep = async (spec: ShellSpec): Promise<Attempt> => ({
+        entry: await runShellStep({
           step,
           spec,
           base,
           runVars,
           vars: shellStepVars(spec),
+          baseVars: { ...envRunVars, ...spec.vars },
           abortSignal,
           session,
           baseCwd: (flow.shell || {}).cwd,
-        });
-        steps.push(entry);
-        if (!entry.ok) failed = true;
+        }),
+        retryable: true,
+      });
+
+      const runOnce = async (): Promise<Attempt> => {
+        if (step.mode === 'shell') return runCommandStep(shellSpec(step, null, env?.id));
+        const target = await resolveStepRequest(step, getCollection);
+        if (target.error !== undefined) {
+          return { entry: { ...base, ok: false, error: target.error }, retryable: false };
+        }
+        const { collection, request } = target;
+        if (request.kind === 'shell') return runCommandStep(shellSpec(step, request, env?.id));
+        return {
+          entry: await runHttpStep({
+            step, collection, request, base, runVars, env, abortSignal, cookieJar,
+          }),
+          retryable: true,
+        };
       };
 
-      if (step.mode === 'shell') {
-        await runCommandStep(shellSpec(step, null, env?.id));
-        continue;
+      // A failing step is tried again while its retry allows — a job that
+      // has not finished yet passes on the attempt after it does. Only the
+      // last attempt is reported, with how many it took.
+      let tries = 1;
+      let { entry, retryable } = await runOnce();
+      while (!entry.ok && retryable && step.retry && tries <= step.retry.times) {
+        await pause(step.retry.intervalMs, abortSignal);
+        tries += 1;
+        ({ entry, retryable } = await runOnce());
       }
-
-      const target = await resolveStepRequest(step, getCollection);
-      if (target.error !== undefined) {
-        steps.push({ ...base, ok: false, error: target.error });
-        failed = true;
-        continue;
-      }
-      const { collection, request } = target;
-
-      if (request.kind === 'shell') {
-        await runCommandStep(shellSpec(step, request, env?.id));
-        continue;
-      }
-
-      const entry = await runHttpStep({ step, collection, request, base, runVars, env, abortSignal });
+      if (tries > 1) entry.attempts = tries;
       steps.push(entry);
       if (!entry.ok) failed = true;
     }
@@ -736,6 +933,35 @@ async function runFlow(
   };
 }
 
+// Several flows, one after another — a folder's worth for a regression pass.
+// Each runs as it would alone (its own variables, its own shell); a stop ends
+// the whole pass, and the flows after a failing one still run, since unlike
+// steps they do not build on each other.
+async function runSuite(
+  list: Flow[],
+  { environmentId, abortSignal, onReport }: RunFlowOptions & {
+    // Each report as it is made, so a caller can keep it (the run history)
+    // before the next flow starts.
+    onReport?: (report: FlowReport) => Promise<FlowReport | void> | FlowReport | void;
+  } = {},
+): Promise<SuiteReport> {
+  const started = Date.now();
+  const reports: FlowReport[] = [];
+  for (const flow of list) {
+    if (abortSignal && abortSignal.aborted) throw cancelledSend();
+    // A flow pinned to an environment keeps it — it only makes sense against
+    // that one deployment; the pass's environment is for every other flow.
+    const report = await runFlow(flow, { environmentId: flow.environmentId || environmentId, abortSignal });
+    reports.push((onReport && await onReport(report)) || report);
+  }
+  return {
+    ok: reports.every((r) => r.ok),
+    startedAt: new Date(started).toISOString(),
+    durationMs: Date.now() - started,
+    flows: reports,
+  };
+}
+
 export {
-  runFlow, valueAt, readFrom, evalAssertion, pristineAssertion,
+  runFlow, runSuite, valueAt, readFrom, evalAssertion, pristineAssertion,
 };

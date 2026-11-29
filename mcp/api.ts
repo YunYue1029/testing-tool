@@ -11,7 +11,8 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type {
   Collection, CollectionInput, Environment, EnvironmentInput, FileMeta, Flow, FlowInput,
-  FlowReport, Folder, HttpRunResult, Overrides, SavedRequest, ShellRunResult, Vars,
+  FlowReport, Folder, HttpRunResult, Overrides, RunSummary, SavedRequest, ShellRunResult,
+  SuiteReport, Vars,
 } from '../server/types.ts';
 
 // The Content-Type an upload is stored under, which is the type its form part
@@ -128,6 +129,8 @@ export const api = {
   // out, so an id that was never there is not an error to it.
   deleteRequest: (colId: string, requestId: string) =>
     request<Collection>('DELETE', `/api/collections/${encodeURIComponent(colId)}/requests/${encodeURIComponent(requestId)}`),
+  patchFolder: (colId: string, folderId: string, fields: Partial<Pick<Folder, 'name' | 'parentId'>>) =>
+    request<Collection>('PATCH', `/api/collections/${encodeURIComponent(colId)}/folders/${encodeURIComponent(folderId)}`, fields),
   createFolder: (colId: string, folder: Folder) =>
     request<Collection>('POST', `/api/collections/${encodeURIComponent(colId)}/folders`, folder),
   // Takes the folders nested under it and every request filed in any of them,
@@ -144,11 +147,21 @@ export const api = {
     request<Flow>('PUT', `/api/flows/${encodeURIComponent(id)}`, f),
   runFlow: (id: string, payload: { environment?: string }) =>
     request<FlowReport>('POST', `/api/flows/${encodeURIComponent(id)}/run`, payload),
+  runFlowStep: (id: string, stepId: string, payload: { environment?: string; vars?: Vars }) =>
+    request<FlowReport>('POST', `/api/flows/${encodeURIComponent(id)}/steps/${encodeURIComponent(stepId)}/run`, payload),
+  runFlows: (payload: { folder_id?: string; flow_ids?: string[]; environment?: string }) =>
+    request<SuiteReport>('POST', '/api/flows/run', payload),
+  listFlowRuns: (id: string) =>
+    request<RunSummary[]>('GET', `/api/flows/${encodeURIComponent(id)}/runs`),
+  getFlowRun: (id: string, runId: string) =>
+    request<FlowReport>('GET', `/api/flows/${encodeURIComponent(id)}/runs/${encodeURIComponent(runId)}`),
   deleteFlow: (id: string) =>
     request<{ ok: boolean }>('DELETE', `/api/flows/${encodeURIComponent(id)}`),
   listFlowFolders: () => request<Folder[]>('GET', '/api/flow-folders'),
   createFlowFolder: (folder: Omit<Folder, 'id'> & { id?: string }) =>
     request<{ folder: Folder; folders: Folder[] }>('POST', '/api/flow-folders', folder),
+  patchFlowFolder: (id: string, fields: Partial<Pick<Folder, 'name' | 'parentId'>>) =>
+    request<Folder[]>('PATCH', `/api/flow-folders/${encodeURIComponent(id)}`, fields),
   // Flows are separate documents, so this cannot be one atomic write; the
   // backend removes the flows first and reports which ones went.
   deleteFlowFolder: (id: string) =>

@@ -3,7 +3,7 @@ import { authHeader, folderWithDescendants } from '../util.ts';
 import { searchWorkspace, highlightParts } from '../search.ts';
 import {
   IconPlus, IconClose, IconPencil, IconFolder, IconCollection, IconImport, IconExport,
-  IconCollapse, IconSearch, IconTerminal,
+  IconCollapse, IconSearch, IconTerminal, IconPlay,
 } from './Icons.tsx';
 
 import type { Collection, Flow, Folder, SavedRequest, SearchHit } from '../types.ts';
@@ -38,6 +38,7 @@ interface SidebarProps {
   onNewFlowFolder: (parentId: string | null) => void;
   onRenameFlowFolder: (folder: Folder) => void;
   onDeleteFlowFolder: (folder: Folder) => void;
+  onRunFlowFolder: (folder: Folder) => void;
 }
 
 // A drag carrying a flow says so in its own type, so a drop target can tell one
@@ -93,7 +94,7 @@ function Sidebar({
   onRenameRequest, onMoveRequest, onNewRequestIn, onNewFolder, onRenameFolder, onDeleteFolder,
   onImport, onExport,
   flows, flowFolders, activeFlowId, onOpenFlow, onNewFlow, onMoveFlow, onMoveFlowFolder,
-  onNewFlowFolder, onRenameFlowFolder, onDeleteFlowFolder,
+  onNewFlowFolder, onRenameFlowFolder, onDeleteFlowFolder, onRunFlowFolder,
 }: SidebarProps) {
   const fileRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -510,6 +511,12 @@ function Sidebar({
               >
                 {f.name}
               </span>
+              <button
+                className="mini"
+                title="Run every flow in this folder"
+                aria-label="Run every flow in this folder"
+                onClick={(e) => { e.stopPropagation(); onRunFlowFolder(f); }}
+              ><IconPlay /></button>
               <button
                 className="mini"
                 title="Rename folder"

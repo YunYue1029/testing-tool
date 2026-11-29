@@ -6,13 +6,13 @@
 // erased before the bundler sees it, so nothing crosses the package boundary
 // at run time.
 export type {
-  ApiKeyAuth, Assertion, AssertOp, Auth, AuthType, BearerAuth, BodyType,
+  ApiKeyAuth, Assertion, AssertOp, Auth, AuthType, BasicAuth, BearerAuth, BodyType,
   Collection, CollectionAuth, Condition, Environment, Extraction, FileMeta, Flow, FlowReport,
   FlowShell, Folder, FormFileRow, FormRow, FormTextRow, HeaderPair,
   HttpRequest, HttpResponse, HttpRunResult, InlineBodyType, InlineRequest, Overrides,
-  RequestBody, ResponseSnapshot, ResponseSource, Row, SavedRequest, ScriptReport,
-  SentSnapshot, ShellRequest, ShellResponse, ShellRunResult, ShellSource, Step, StepMode,
-  StepReport, ValueSource, Vars,
+  RequestBody, ResponseSnapshot, ResponseSource, Retry, Row, RunSummary, SavedRequest,
+  ScriptReport, SentSnapshot, ShellRequest, ShellResponse, ShellRunResult, ShellSource, Step,
+  StepMode, StepReport, SuiteReport, ValueSource, Vars,
 } from '../../server/types.ts';
 
 import type {
@@ -31,6 +31,8 @@ export interface AuthForm {
   prefix: string;
   header: string;
   value: string;
+  username: string;
+  password: string;
 }
 
 // What authentication a request will actually send, without revealing the
@@ -56,6 +58,7 @@ export interface RunReport extends Partial<FlowReport> {
   error?: string;
   oneStep?: string;
   stopped?: boolean; // given up on before it finished
+  past?: boolean; // opened from the flow's history, not run just now
 }
 
 // What came back from a run, as the panels show it. A shell test answers with

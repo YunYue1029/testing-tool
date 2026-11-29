@@ -6,7 +6,8 @@ browser, straight from Node.js.
 ## Features
 
 - Build and send requests: methods (GET/POST/PUT/PATCH/DELETE/…), query params,
-  custom headers, and JSON/text/`multipart/form-data` bodies (files included).
+  custom headers, and JSON/text/`multipart/form-data`/`x-www-form-urlencoded`
+  bodies (files included); redirects followed or kept as the answer.
 - **Body variants**: keep multiple named bodies per request (e.g. "valid",
   "missing field", "bad format") and switch between them — no more commenting
   payloads in and out.
@@ -17,15 +18,19 @@ browser, straight from Node.js.
   mirrors the API's route tree — see below.
 - **Environments**: define variables and reference them anywhere with
   `{{variable}}` (URL, params, headers, body) — highlighted inline, hover to
-  see the resolved value.
-- **Collection auth**: a default `Bearer {{token}}` or API-key header applied to
-  every request that does not set that header itself.
+  see the resolved value. `{{$uuid}}`, `{{$timestamp}}`, `{{$isoTimestamp}}`,
+  `{{$randomInt}}` and `{{$randomEmail}}` are generated fresh at every use.
+- **Collection auth**: a default `Bearer {{token}}`, API-key header or Basic
+  auth applied to every request that does not set that header itself.
 - **Post-response scripts**: run JS after each response, e.g.
   `env.set('token', res.json().access_token)` to capture a login token into
   the active environment.
 - **Flows**: chain saved or typed-in requests to exercise a whole feature end to end
   (login → create → read → update → delete), passing values between steps and
   asserting what comes back — see below.
+- **Run history and regression passes**: the last 20 runs of each flow are
+  kept; a flow folder runs as one pass from the sidebar, MCP, or the command
+  line (below).
 - **Postman import**: v2.x collection and environment exports.
 
 ## `{{dy_url}}` — URLs from the folder tree
@@ -58,11 +63,20 @@ Either way, each step can:
 - **extract** a value into a run variable later steps use as `{{var}}`
   (e.g. `data.id` → `user_id`)
 - **assert** on `status` / `body` / `header` / `cookie` / `time` with
-  `eq`, `neq`, `exists`, `missing`, `contains`, `matches`, `lt`, `gt`
+  `eq`, `neq`, `exists`, `missing`, `contains`, `not_contains`, `matches`,
+  `lt`, `gt`, `lte`, `gte`, `type`. Paths read `data.items[0].id`,
+  `data.items[-1]` and `data.items[id={{user_id}}].name`; an object or array
+  compares as JSON, and `contains` on an array means an element (a record
+  matches by subset: `{"id": 7}`)
 - run a **script** for checks the rules above cannot express, via
   `expect(cond, message)`
 - be marked **always**, so a teardown step still runs after an earlier failure
   and a failed run does not leave its rows behind
+- **retry** a set number of times, a set interval apart, for what only becomes
+  true after a while (a job finishing); and carry its own **timeout**
+
+A flow can also **keep cookies between steps** (per host, off by default), so a
+session-cookie login carries through the run.
 
 A failure stops the chain — the steps after it were going to act on an id that
 was never created. Run variables (including a token a login script saves with
@@ -102,7 +116,19 @@ npm test
 ```
 
 Node's built-in runner, no extra dependencies. Covers URL/variable resolution,
-the Postman import, and the flow runner (including a real HTTP round trip).
+the Postman import, the flow runner (including a real HTTP round trip), the
+store, and the MCP server's translation of flows.
+
+### Running flows in CI
+
+```bash
+npm run flows -- --folder Auth --env local --junit reports/flows.xml
+```
+
+Runs in-process straight off the data directory — no backend needed. `--flow`
+(repeatable) picks flows by id or name, `--folder` by id, path or name, and
+`--data` points at another data directory. Exits 1 when a flow fails, 2 on a bad
+command line.
 
 ## A note on exposure
 
@@ -114,13 +140,18 @@ same reason — its tools drive that same backend. `HOST` and `MCP_HTTP_HOST`
 override the bind addresses; there is no good reason to widen either. Keep both
 off the LAN.
 
+Binding loopback does not stop a web page that points its own DNS name at
+`127.0.0.1` (DNS rebinding), so `/api` also refuses any request whose `Host` is
+not this machine or whose `Origin` is a page elsewhere.
+
 ## Data layout
 
 ```
 data/
   collections/<id>.json   # { id, name, baseUrl, auth, folders: [...], requests: [...] }
   environments/<id>.json  # { id, name, variables: {...}, disabled: [...] }
-  flows/<id>.json         # { id, name, group, environmentId, steps: [...] }
+  flows/<id>.json         # { id, name, folderId, environmentId, steps: [...] }
+  runs/<flowId>/*.json    # the last 20 run reports of each flow
   base_urls.json          # the base-URL pick-list
   uploads/                # bytes + metadata for form-data file fields
 ```

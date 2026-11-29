@@ -6,8 +6,8 @@ import { z } from 'zod';
 import { api } from './api.ts';
 import { newId } from '../server/ids.ts';
 import type {
-  Auth, Collection, Environment, Flow, Folder, FormRow, HttpRequest, HttpResponse, InlineRequest,
-  RequestBody, Row, SavedRequest, ShellResponse,
+  Auth, Collection, CollectionAuth, Environment, Flow, Folder, FormRow, HttpRequest, HttpResponse,
+  InlineRequest, RequestBody, Row, SavedRequest, ShellResponse, StepInput,
 } from '../server/types.ts';
 
 // ---- multipart/form-data fields ----
@@ -106,12 +106,49 @@ export function toRows(
 // a schema cannot say "token when bearer, header and value when apikey". The
 // backend normalises it; here it is only carried.
 export const authIn = z.object({
-  type: z.enum(['inherit', 'none', 'bearer', 'apikey']),
+  type: z.enum(['inherit', 'none', 'bearer', 'apikey', 'basic']),
   prefix: z.string().optional(),
   token: z.string().optional(),
   header: z.string().optional(),
   value: z.string().optional(),
+  username: z.string().optional(),
+  password: z.string().optional(),
 });
+export type McpAuth = z.infer<typeof authIn>;
+
+// Only the fields the chosen type uses, so a stored auth never carries the
+// token of a type it no longer is.
+export function authFromMcp(a: McpAuth): Auth {
+  switch (a.type) {
+    case 'bearer':
+      return { type: 'bearer', token: a.token || '', ...(a.prefix !== undefined ? { prefix: a.prefix } : {}) };
+    case 'apikey': return { type: 'apikey', header: a.header || '', value: a.value || '' };
+    case 'basic': return { type: 'basic', username: a.username || '', password: a.password || '' };
+    default: return { type: a.type };
+  }
+}
+
+// A collection's default auth as a tool call writes it. A collection has
+// nothing to inherit from, so inherit and none both mean off — stored as ''.
+export function collectionAuthFromMcp(a: McpAuth): CollectionAuth {
+  return a.type === 'inherit' || a.type === 'none' ? '' : authFromMcp(a);
+}
+
+// The other way. The legacy raw-string form is an Authorization header with
+// that value, which is what an apikey on Authorization sends.
+export function collectionAuthOut(auth: CollectionAuth | null | undefined): McpAuth | null {
+  if (!auth) return null;
+  if (typeof auth === 'string') {
+    return auth.trim() ? { type: 'apikey', header: 'Authorization', value: auth } : null;
+  }
+  return auth.type === 'none' || auth.type === 'inherit' ? null : auth as McpAuth;
+}
+
+// The operators an assertion or a step's `when` may use.
+export const opIn = z.enum([
+  'eq', 'neq', 'exists', 'missing', 'contains', 'not_contains', 'matches',
+  'lt', 'gt', 'lte', 'gte', 'type',
+]);
 
 // A flow step's own request, in the flat shape a tool call gives. Headers and
 // params arrive as objects here — a caller writing {"Authorization": "Bearer
@@ -124,6 +161,7 @@ export const inlineIn = z.object({
   body_type: z.enum(['none', 'json', 'text']).optional(),
   body: z.string().optional(),
   auth: authIn.optional(),
+  follow_redirects: z.boolean().optional(),
 });
 export type McpInline = z.infer<typeof inlineIn>;
 
@@ -143,7 +181,8 @@ export function inlineFromMcp(inline: McpInline): InlineRequest {
     params: toRows(inline.params),
     bodyType: inline.body_type || guessBodyType(inline.body),
     body: inline.body || '',
-    auth: (inline.auth as Auth | undefined) || { type: 'inherit' },
+    auth: inline.auth ? authFromMcp(inline.auth) : { type: 'inherit' },
+    ...(inline.follow_redirects === false ? { followRedirects: false } : {}),
   };
 }
 
@@ -158,7 +197,111 @@ function inlineToMcp(r: InlineRequest): McpInline {
     body_type: r.bodyType || 'none',
     body: r.body || '',
     ...(r.auth && r.auth.type !== 'inherit' ? { auth: r.auth } : {}),
+    ...(r.followRedirects === false ? { follow_redirects: false } : {}),
   };
+}
+
+// ---- flow steps ----
+// One step as save_flow takes it and get_flow gives it back.
+export const stepIn = z.object({
+  // The id get_flow reported, so a step stays the same step across a save.
+  // Left out, the store mints a fresh one, stranding whatever still points
+  // at the old id — a single-step run, or a step opened in the UI.
+  id: z.string().optional(),
+  name: z.string().optional(),
+  mode: z.enum(['saved', 'inline', 'shell']).optional(),
+  collection_id: z.string().optional(),
+  request_id: z.string().optional(),
+  // Same auth a saved request has. A login typed into a flow needs
+  // {"type":"none"} for exactly the reason one saved does.
+  inline: inlineIn.optional(),
+  // Shell mode. {{vars}} in the command are resolved at run time, so a
+  // command can go looking for what an earlier step captured. `cwd` is a
+  // cd in the shell the flow shares, so the steps after this one carry on
+  // from there unless they name a directory of their own.
+  command: z.string().optional(),
+  cwd: z.string().optional(),
+  // How long the command, or the request, may take.
+  timeout_ms: z.number().optional(),
+  enabled: z.boolean().optional(),
+  always: z.boolean().optional(),
+  // Try a failing step again, `times` more attempts `interval_ms` apart.
+  retry: z.object({
+    times: z.number().int().positive(),
+    interval_ms: z.number().int().nonnegative().optional(),
+  }).optional(),
+  when: z.array(z.object({
+    var: z.string(),
+    op: opIn.optional(),
+    value: z.string().optional(),
+  })).optional(),
+  extract: z.array(z.object({
+    var: z.string(),
+    from: z.enum([
+      'body', 'header', 'cookie', 'status', 'time',
+      'stdout', 'stderr', 'exit_code',
+    ]).optional(),
+    path: z.string().optional(),
+  })).optional(),
+  assert: z.array(z.object({
+    source: z.enum([
+      'status', 'body', 'header', 'cookie', 'time',
+      'stdout', 'stderr', 'exit_code',
+    ]),
+    path: z.string().optional(),
+    op: opIn.optional(),
+    value: z.union([z.string(), z.number(), z.boolean()]).optional(),
+  })).optional(),
+  script: z.string().optional(),
+  overrides: z.object({
+    url: z.string().optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    body: z.string().optional(),
+  }).optional(),
+});
+export type McpStep = z.infer<typeof stepIn>;
+
+// The stored steps from what save_flow was given, refusing a step that cannot
+// run in the mode it names — saying which step, by number and name.
+export function stepsFromMcp(steps: McpStep[]): StepInput[] {
+  return steps.map((s, i) => {
+    // The step says which it is, but a step carrying only an inline request
+    // clearly means inline — making callers state it twice is a trap.
+    const mode = s.mode
+      || (s.command ? 'shell' : (s.inline && !s.request_id ? 'inline' : 'saved'));
+    const where = `Step ${i + 1}${s.name ? ` ("${s.name}")` : ''}`;
+    if (mode === 'inline' && !s.inline) {
+      throw new Error(`${where} is inline but has no inline request — give it inline:{url:…}`);
+    }
+    if (mode === 'shell' && !(s.command || '').trim()) {
+      throw new Error(`${where} is a shell step but has no command — give it command:"…"`);
+    }
+    if (mode === 'saved' && !(s.collection_id && s.request_id)) {
+      throw new Error(
+        `${where} needs collection_id and request_id, mode:"inline" with an inline request, `
+        + 'or mode:"shell" with a command',
+      );
+    }
+    return {
+      id: s.id || undefined,
+      name: s.name || '',
+      mode,
+      collectionId: s.collection_id || null,
+      requestId: s.request_id || null,
+      request: s.inline && inlineFromMcp(s.inline),
+      command: s.command || '',
+      cwd: s.cwd || '',
+      timeout: s.timeout_ms,
+      enabled: s.enabled !== false,
+      always: s.always === true,
+      ...(s.retry ? { retry: { times: s.retry.times, intervalMs: s.retry.interval_ms ?? 1000 } } : {}),
+      when: s.when || [],
+      extract: s.extract || [],
+      assert: s.assert || [],
+      script: s.script || '',
+      overrides: s.overrides,
+    };
+  });
 }
 
 
@@ -260,7 +403,8 @@ export async function flowOut(f: Flow, envs?: Environment[]) {
     vars: await varsOut(f.vars, envs),
     shell_session: !f.shell || f.shell.session !== false,
     shell_cwd: (f.shell && f.shell.cwd) || '',
-    steps: (f.steps || []).map((s) => ({
+    ...(f.cookieJar ? { cookie_jar: true } : {}),
+    steps: (f.steps || []).map((s): McpStep => ({
       id: s.id,
       name: s.name || '',
       mode: s.mode,
@@ -272,9 +416,10 @@ export async function flowOut(f: Flow, envs?: Environment[]) {
       ...(s.timeout ? { timeout_ms: s.timeout } : {}),
       ...(s.enabled === false ? { enabled: false } : {}),
       ...(s.always ? { always: true } : {}),
-      ...(s.when && s.when.length ? { when: s.when } : {}),
-      ...(s.extract && s.extract.length ? { extract: s.extract } : {}),
-      ...(s.assert && s.assert.length ? { assert: s.assert } : {}),
+      ...(s.retry ? { retry: { times: s.retry.times, interval_ms: s.retry.intervalMs } } : {}),
+      ...(s.when && s.when.length ? { when: s.when as McpStep['when'] } : {}),
+      ...(s.extract && s.extract.length ? { extract: s.extract as McpStep['extract'] } : {}),
+      ...(s.assert && s.assert.length ? { assert: s.assert as McpStep['assert'] } : {}),
       ...(s.script ? { script: s.script } : {}),
       ...(s.overrides ? { overrides: s.overrides } : {}),
     })),

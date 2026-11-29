@@ -5,7 +5,9 @@ import { api } from '../api.ts';
 import { newId } from '../../server/ids.ts';
 import { folderPath } from '../../server/resolve.ts';
 import type { Folder } from '../../server/types.ts';
-import { requireCollection, requireFolder } from '../shape.ts';
+import {
+  authIn, collectionAuthFromMcp, collectionAuthOut, requireCollection, requireFolder,
+} from '../shape.ts';
 import type { Tool } from '../server.ts';
 
 export function register(tool: Tool): void {
@@ -39,6 +41,8 @@ export function register(tool: Tool): void {
       collection_id: c.id,
       name: c.name,
       base_url: c.baseUrl || null,
+      // The default every request that inherits sends.
+      auth: collectionAuthOut(c.auth),
       folders: (c.folders || []).map((f) => ({
         folder_id: f.id,
         name: f.name,
@@ -100,25 +104,48 @@ export function register(tool: Tool): void {
     description:
       'Create an empty collection. Without base_url it reads {{<name>_url}} from the environment — ' +
       'added, empty, to every environment; fill it in with set_env_var. Pass base_url only to pin ' +
-      'something else.',
-    inputSchema: { name: z.string(), base_url: z.string().optional() },
-  }, async ({ name, base_url }) => {
-    const c = await api.createCollection({ name, baseUrl: base_url || '' });
-    return { collection_id: c.id, name: c.name, base_url: c.baseUrl || null, requests: [], updated_at: c.updatedAt };
+      'something else. auth is the default every inheriting request sends, e.g. ' +
+      '{"type":"bearer","token":"{{token}}"}.',
+    inputSchema: { name: z.string(), base_url: z.string().optional(), auth: authIn.optional() },
+  }, async ({ name, base_url, auth }) => {
+    const c = await api.createCollection({
+      name, baseUrl: base_url || '', ...(auth ? { auth: collectionAuthFromMcp(auth) } : {}),
+    });
+    return {
+      collection_id: c.id, name: c.name, base_url: c.baseUrl || null,
+      auth: collectionAuthOut(c.auth), requests: [], updated_at: c.updatedAt,
+    };
   });
 
-  tool('set_collection_base_url', {
-    title: 'Set a collection base URL',
+  tool('update_collection', {
+    title: 'Update a collection',
     description:
-      'Set (or clear with "") the collection\'s own base_url, the first thing base_url resolution ' +
-      'tries; it may contain {{vars}}.',
-    inputSchema: { collection_id: z.string(), base_url: z.string() },
-  }, async ({ collection_id, base_url }) => {
+      'Rename a collection (name), set or clear ("") its own base_url — the first thing base_url ' +
+      'resolution tries, may contain {{vars}} — or set its default auth, sent by every request ' +
+      'that inherits: {"type":"bearer","token":"{{token}}"}, {"type":"apikey","header":"X-API-Key",' +
+      '"value":"{{key}}"}, {"type":"basic","username":"{{user}}","password":"{{pass}}"}, or ' +
+      '{"type":"none"} for off. An omitted field is kept.',
+    inputSchema: {
+      collection_id: z.string(),
+      name: z.string().optional(),
+      base_url: z.string().optional(),
+      auth: authIn.optional(),
+    },
+  }, async ({ collection_id, name, base_url, auth }) => {
     // The PATCH answers a wrong id with a bare "Not found", which is why it is
     // still looked up first.
     const c = await requireCollection(collection_id);
-    const saved = await api.patchCollection(c.id, { baseUrl: base_url });
-    return { collection_id: saved.id, name: saved.name, base_url: saved.baseUrl || null };
+    const saved = await api.patchCollection(c.id, {
+      ...(name !== undefined ? { name } : {}),
+      ...(base_url !== undefined ? { baseUrl: base_url } : {}),
+      ...(auth !== undefined ? { auth: collectionAuthFromMcp(auth) } : {}),
+    });
+    return {
+      collection_id: saved.id,
+      name: saved.name,
+      base_url: saved.baseUrl || null,
+      auth: collectionAuthOut(saved.auth),
+    };
   });
 
   tool('create_folder', {
@@ -142,6 +169,36 @@ export function register(tool: Tool): void {
       name: folder.name,
       parent_folder_id: folder.parentId,
       path: folderPath(saved.folders, folder.id),
+    };
+  });
+
+  tool('update_folder', {
+    title: 'Rename or move a folder',
+    description:
+      'Rename a collection folder (name) or move it under another (parent_folder_id; "" for the ' +
+      'collection root). Its name is a {{dy_url}} path segment, so every request inside — nested ' +
+      'folders included — follows to the new path.',
+    inputSchema: {
+      collection_id: z.string(),
+      folder_id: z.string(),
+      name: z.string().optional(),
+      parent_folder_id: z.string().optional(),
+    },
+  }, async ({ collection_id, folder_id, name, parent_folder_id }) => {
+    const c = await requireCollection(collection_id);
+    requireFolder(c, folder_id);
+    if (parent_folder_id) requireFolder(c, parent_folder_id);
+    const saved = await api.patchFolder(c.id, folder_id, {
+      ...(name !== undefined ? { name } : {}),
+      ...(parent_folder_id !== undefined ? { parentId: parent_folder_id || null } : {}),
+    });
+    const f = (saved.folders || []).find((x) => x.id === folder_id)!;
+    return {
+      collection_id: saved.id,
+      folder_id: f.id,
+      name: f.name,
+      parent_folder_id: f.parentId || null,
+      path: folderPath(saved.folders, f.id),
     };
   });
 

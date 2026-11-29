@@ -1071,3 +1071,29 @@ input[type=checkbox], input[type=radio] { box-shadow: none; accent-color: var(--
 .step-body-code > .cm-editor { min-height: 70px; max-height: 40vh; }
 
 .report-detail { display: flex; flex-direction: column; gap: 4px; margin: 8px 0 12px; }
+
+/* ---- Script output, run settings, run history ---- */
+.script-logs {
+  margin-bottom: 8px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg-2); font-size: 12px;
+}
+.script-logs summary { cursor: pointer; padding: 4px 10px; color: var(--muted); }
+.script-logs pre {
+  margin: 0; padding: 6px 10px; max-height: calc(1.4em * 12); overflow: auto;
+  font-family: 'SF Mono', Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+}
+.check-row {
+  display: flex; align-items: center; gap: 6px; margin: 8px 0; font-size: 13px; cursor: pointer;
+}
+.request-settings { padding-top: 4px; }
+.flow-step-flags { flex-wrap: wrap; }
+.step-retry input { width: 64px; padding: 2px 6px; }
+.run-history { min-width: 460px; }
+.run-history-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+.run-history-table td { padding: 6px 8px; border-top: 1px solid var(--border); }
+.run-history-table tr { cursor: pointer; }
+.run-history-table tr:hover, .run-history-table tr.opening { background: var(--accent-soft); }
+.run-history-table td.ok { color: var(--green); width: 1.5em; }
+.run-history-table td.err { color: var(--red); width: 1.5em; }
+.run-history-table td.num { text-align: right; color: var(--muted); white-space: nowrap; }
+.run-history .flow-summary { display: inline-block; margin-top: 4px; }

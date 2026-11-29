@@ -25,6 +25,9 @@ export interface FlowDraft {
 
   report: RunReport | null;
   forgetReports: (ids: string[]) => void;
+  // Put a report on a flow from elsewhere — one opened from its history, or
+  // from a folder run.
+  showReport: (flowId: string, report: RunReport) => void;
   running: boolean;
   runningStep: string | null; // step id being run on its own
   runFlow: (envId: string | null) => Promise<void>;
@@ -56,6 +59,8 @@ export default function useFlowDraft({ putFlow }: Deps): FlowDraft {
   // a report answers for the flow as it stood minutes ago, and one restored
   // from yesterday's tab would be answering for something else.
   const [reports, setReports] = useState<Record<string, RunReport>>({});
+  const reportsRef = useRef(reports);
+  reportsRef.current = reports;
   const forgetReports = (ids: string[]) => setReports((all) => {
     const next = { ...all };
     for (const id of ids) delete next[id];
@@ -117,8 +122,14 @@ export default function useFlowDraft({ putFlow }: Deps): FlowDraft {
     setRunningStep(stepId);
     try {
       await saveFirst();
+      // What the last run captured goes along, so a step built on an id an
+      // earlier step created runs on its own instead of failing for the lack
+      // of it.
+      const before = reportsRef.current[id];
       const rep = await api.runFlowStep(
-        id, stepId, { environment: envId || undefined }, controller.signal,
+        id, stepId,
+        { environment: envId || undefined, vars: (before && before.vars) || undefined },
+        controller.signal,
       );
       const entry = rep.steps[0]!;
       setReports((all) => {
@@ -135,6 +146,7 @@ export default function useFlowDraft({ putFlow }: Deps): FlowDraft {
             // What the summary bar reports on, so it says "step" rather than
             // passing a one-step run off as the whole flow.
             oneStep: stepId,
+            past: false,
           },
         };
       });
@@ -169,6 +181,7 @@ export default function useFlowDraft({ putFlow }: Deps): FlowDraft {
     },
     report: flow ? reports[flow.id] || null : null,
     forgetReports,
+    showReport: (flowId, report) => setReports((all) => ({ ...all, [flowId]: report })),
     running,
     runningStep,
     runFlow,

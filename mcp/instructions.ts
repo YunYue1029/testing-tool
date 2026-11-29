@@ -28,7 +28,7 @@ flows chain steps into feature tests; environments hold shared {{vars}}.
 - Skip {{dy_url}} only for one-off external calls: a full http(s):// url is
   sent verbatim (no base_url, no folder path).
 - base_url resolves per request, most specific wins:
-    1. the collection's own base_url (set_collection_base_url / create_collection)
+    1. the collection's own base_url (update_collection / create_collection)
     2. the environment's base_url variable
     3. built-in default http://localhost:8000
   Several services at once: one collection per service, each with its own
@@ -39,7 +39,8 @@ flows chain steps into feature tests; environments hold shared {{vars}}.
 Cataloguing an API's endpoints (once per route, not per test):
 1. list_collections -> find or create_collection.
 2. get_collection -> folders (folder_id, path) + endpoints; check structure first.
-3. create_folder (nest via parent_folder_id) — name folders after routes.
+3. create_folder (nest via parent_folder_id) — name folders after routes;
+   update_folder renames or moves one, and every request inside follows.
 4. save_request with request.folder_id and a {{dy_url}}/... url.
 5. run_saved_request (pass environment when vars/token needed).
 Testing goes through flows, with the steps typed into the flow (below).
@@ -73,8 +74,31 @@ Flows — testing a whole feature, not one endpoint:
   mark the delete step always:true and a failed run still cleans up.
 - Checks. assert: source status|body|header|cookie|time (a request) or
   exit_code|stdout|stderr|time (a command), op eq|neq|exists|missing|contains|
-  matches|lt|gt, a path into a JSON body or stdout; values may hold {{vars}}.
-  script: JS with expect(cond, message) for what assert cannot say.
+  not_contains|matches|lt|gt|lte|gte|type, a path into a JSON body or stdout;
+  values and paths may hold {{vars}} (run, environment).
+  Paths: data.items.0.id, data.items[0].id, data.items[-1] (last),
+  data.items[id={{user_id}}].name (the element whose id matches), items.length.
+  An object or array compares as JSON: eq {"id":7,"name":"a"} is structural;
+  contains on an array means an element — {"id":{{user_id}}} matches any item
+  carrying that id — and on an object a sub-record. type: array|object|string|
+  number|boolean|null. An extracted object or array is captured as its JSON.
+  script: JS with expect(cond, message) for what assert cannot say;
+  console.log output comes back as script_logs on a failed step.
+- retry:{times, interval_ms} tries a failing step again — for what only
+  becomes true after a while (a job finishing, a webhook landing). Prefer it
+  to a shell "sleep". timeout_ms bounds a request or a command (default 30s).
+- cookie_jar:true on the flow sends each step the cookies earlier steps were
+  given, per host — a session-cookie login then carries through. Off by
+  default; a step's own Cookie header always wins.
+- Dynamic values: {{$uuid}}, {{$timestamp}}, {{$isoTimestamp}}, {{$randomInt}},
+  {{$randomEmail}} are generated fresh at each use — unique test data per run,
+  e.g. an email no earlier run registered. Extract it from the response when a
+  later step needs the same value.
+- Debugging one step: run_flow_step with the vars a run_flow returned, so the
+  ids earlier steps captured still resolve, instead of rerunning the chain.
+- run_flows runs a flow folder (or flow_ids, or everything) as a regression
+  pass. Every full run is kept: list_flow_runs shows a flow's last 20, and
+  list_flow_runs with run_id reads one — "did this pass yesterday?".
   when: [{var, op, value}] runs the step only while every condition holds,
   else skips it (not a failure), read against the environment and the run so
   far with an empty value counting as missing — so get-or-create is a lookup
@@ -108,8 +132,9 @@ Flows — testing a whole feature, not one endpoint:
   endpoint when one exists — a command ties the test to how the thing is
   deployed.
 - Flows are filed in their own folder tree (list_flows, create_flow_folder,
-  save_flow folder_id): organisation only, nothing to do with {{dy_url}} —
-  name those folders after the feature under test, not after routes.
+  update_flow_folder, save_flow folder_id): organisation only, nothing to do
+  with {{dy_url}} — name those folders after the feature under test, not after
+  routes.
 
 Where a {{var}} should live (most specific wins at run time):
 - request vars (save_request request.vars, save_shell_test test.vars): an id
@@ -140,11 +165,13 @@ Post-response scripts (save_request request.script, save_shell_test test.script)
 
 Auth & environments:
 - Collections may define a default auth (e.g. Bearer {{token}}) applied to
-  requests lacking that header — never add Authorization headers by hand.
+  requests lacking that header — set it with update_collection auth (or
+  create_collection auth); never add Authorization headers by hand.
   A request's or inline step's auth says what it sends: {"type":"inherit"}
   (the default) takes the collection's, {"type":"none"} sends nothing,
-  {"type":"bearer","token":"{{token}}","prefix":"Bearer"} or
-  {"type":"apikey","header":"X-API-Key","value":"{{token}}"} give it its own.
+  {"type":"bearer","token":"{{token}}","prefix":"Bearer"},
+  {"type":"apikey","header":"X-API-Key","value":"{{token}}"} or
+  {"type":"basic","username":"{{user}}","password":"{{pass}}"} give it its own.
 - A login must set auth: {"type":"none"}. Otherwise it goes out carrying the
   token it exists to replace, and a backend that reads anything from that token
   (a timezone claim, a tenant) answers as the stale token's user — so the new
@@ -166,8 +193,12 @@ Rules:
   whole; get_request lists them with each file's file_id, and {key, file_id}
   keeps an upload without reading the file again. Omitting form keeps the
   fields already saved. Flow inline steps take no form: a flow uploads
-  through a saved step. A json/text body is only sent when body_type is json
-  or text, however many variants are stored.
+  through a saved step. body_type urlencoded sends form's text fields as
+  application/x-www-form-urlencoded instead. A json/text body is only sent when
+  body_type is json or text, however many variants are stored.
+- Redirects are followed unless follow_redirects:false (save_request,
+  send_request, an inline step) — then the 3xx comes back, so a redirect can
+  be asserted: status eq 302, header location contains /login.
 - Deletes are permanent — there is no undo. A flow step pointing at a deleted
   request or collection stays in its flow and fails as missing when run; the
   reply's used_by_flows lists those steps for repointing with save_flow.

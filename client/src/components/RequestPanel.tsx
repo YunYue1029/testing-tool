@@ -187,6 +187,9 @@ export default function RequestPanel({
         <button className={tab === 'script' ? 'active' : ''} onClick={() => setTab('script')}>
           Script{(request.script || '').trim() ? ' •' : ''}
         </button>
+        <button className={tab === 'settings' ? 'active' : ''} onClick={() => setTab('settings')}>
+          Settings{request.followRedirects === false ? ' •' : ''}
+        </button>
       </div>
 
       <div className="tab-body">
@@ -264,7 +267,7 @@ export default function RequestPanel({
         {tab === 'body' && (
           <div className="body-editor">
             <div className="body-type">
-              {['none', 'json', 'text', 'form'].map((t) => (
+              {['none', 'json', 'text', 'form', 'urlencoded'].map((t) => (
                 <label key={t}>
                   <input
                     type="radio"
@@ -272,19 +275,20 @@ export default function RequestPanel({
                     checked={request.bodyType === t}
                     onChange={() => set({ bodyType: t as BodyType })}
                   />
-                  {t === 'form' ? 'FORM-DATA' : t.toUpperCase()}
+                  {t === 'form' ? 'FORM-DATA' : t === 'urlencoded' ? 'URL-ENCODED' : t.toUpperCase()}
                 </label>
               ))}
             </div>
-            {request.bodyType === 'form' && (
+            {(request.bodyType === 'form' || request.bodyType === 'urlencoded') && (
               <FormDataEditor
                 rows={request.form}
                 vars={vars}
                 onChange={(form) => set({ form })}
                 onUploadFile={onUploadFile}
+                textOnly={request.bodyType === 'urlencoded'}
               />
             )}
-            {request.bodyType !== 'none' && request.bodyType !== 'form' && (
+            {request.bodyType !== 'none' && request.bodyType !== 'form' && request.bodyType !== 'urlencoded' && (
               <>
                 <div className="body-variants">
                   {(request.bodies || []).map((b) => (
@@ -328,6 +332,22 @@ export default function RequestPanel({
             )}
           </div>
         )}
+        {tab === 'settings' && (
+          <div className="request-settings">
+            <label className="check-row">
+              <input
+                type="checkbox"
+                checked={request.followRedirects !== false}
+                onChange={(e) => set({ followRedirects: e.target.checked ? undefined : false })}
+              />
+              Follow redirects
+              <HelpTip>
+                Unchecked, a 3xx comes back as the answer itself, so a flow can assert on the
+                status and its <code>location</code> header.
+              </HelpTip>
+            </label>
+          </div>
+        )}
         {tab === 'script' && (
           <div className="script-editor">
             <label className="field-label">
@@ -336,7 +356,7 @@ export default function RequestPanel({
                 Runs after each response. API: <code>res.status</code>, <code>res.headers</code>,{' '}
                 <code>res.cookies</code>, <code>res.body</code>, <code>res.json()</code>,{' '}
                 <code>env.get('name')</code>, <code>env.set('name', value)</code> — saved into the
-                active environment.
+                active environment. <code>console.log</code> output shows under the response.
               </HelpTip>
             </label>
             <CodeEditor

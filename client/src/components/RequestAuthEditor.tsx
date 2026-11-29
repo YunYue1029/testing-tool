@@ -8,6 +8,7 @@ const TYPES = [
   ['none', 'No Auth'],
   ['bearer', 'Bearer Token'],
   ['apikey', 'API Key (header)'],
+  ['basic', 'Basic Auth'],
 ];
 
 // What a request sends for authentication: the collection's default, its own,
@@ -42,6 +43,7 @@ export default function RequestAuthEditor(
     type: stored.type,
     ...(stored.type === 'bearer' ? { token: stored.token, prefix: stored.prefix } : {}),
     ...(stored.type === 'apikey' ? { header: stored.header, value: stored.value } : {}),
+    ...(stored.type === 'basic' ? { username: stored.username, password: stored.password } : {}),
   };
 
   function set(patch: Partial<AuthForm>) {
@@ -84,6 +86,15 @@ export default function RequestAuthEditor(
           <input value={form.header} placeholder="X-API-Key" onChange={(e) => set({ header: e.target.value })} />
           <label className="field-label">Value</label>
           <input value={form.value} placeholder="{{token}}" onChange={(e) => set({ value: e.target.value })} />
+        </div>
+      )}
+
+      {form.type === 'basic' && (
+        <div className="auth-fields">
+          <label className="field-label">Username</label>
+          <input value={form.username} placeholder="{{username}}" onChange={(e) => set({ username: e.target.value })} />
+          <label className="field-label">Password</label>
+          <input value={form.password} placeholder="{{password}}" onChange={(e) => set({ password: e.target.value })} />
         </div>
       )}
     </div>

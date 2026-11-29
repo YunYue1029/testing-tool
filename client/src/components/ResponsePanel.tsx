@@ -29,13 +29,29 @@ function base64ToBlob(b64: string, type?: string): Blob {
 // which differ in everything else.
 function ScriptResult({ scriptResult }: { scriptResult: ScriptReport | null | undefined }) {
   if (!scriptResult) return null;
+  const saved = Object.entries(scriptResult.saved || {});
   return (
-    <div className={`script-result ${scriptResult.error ? 'err' : 'ok'}`}>
-      {scriptResult.error
-        ? `⚠ Script: ${scriptResult.error}`
-        : `✓ Saved to environment: ${Object.entries(scriptResult.saved || {})
-          .map(([k, v]) => `${k} = ${trunc(v)}`).join(', ')}`}
-    </div>
+    <>
+      {(scriptResult.error || saved.length > 0) && (
+        <div className={`script-result ${scriptResult.error ? 'err' : 'ok'}`}>
+          {scriptResult.error
+            ? `⚠ Script: ${scriptResult.error}`
+            : `✓ Saved to environment: ${saved.map(([k, v]) => `${k} = ${trunc(v)}`).join(', ')}`}
+        </div>
+      )}
+      <ScriptLogs logs={scriptResult.logs} />
+    </>
+  );
+}
+
+// What a script printed with console.log, in the order it printed it.
+export function ScriptLogs({ logs }: { logs: string[] | undefined }) {
+  if (!logs || !logs.length) return null;
+  return (
+    <details className="script-logs" open>
+      <summary>Script output ({logs.length})</summary>
+      <pre>{logs.join('\n')}</pre>
+    </details>
   );
 }
 

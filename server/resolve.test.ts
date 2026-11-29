@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 
 import {
   substitute, rowsToObject, collapseSlashes, folderChain, folderPath, dyUrl,
-  composeUrl, buildUrl, authHeader, applyCollectionBaseUrl, envVars, requestVars,
+  composeUrl, buildUrl, authHeader, authValue, applyCollectionBaseUrl, envVars, requestVars,
+  isDynamicVar,
 } from './resolve.ts';
 import type { Auth } from './types.ts';
 
@@ -256,5 +257,48 @@ test('envVars', async (t) => {
 
   await t.test('is empty without an environment', () => {
     assert.deepEqual(envVars(null), {});
+  });
+});
+
+test('dynamic variables', async (t) => {
+  await t.test('generate a fresh value at every use', () => {
+    const a = substitute('{{$uuid}}', {});
+    const b = substitute('{{$uuid}}', {});
+    assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.notEqual(a, b);
+  });
+
+  await t.test('cover timestamps, numbers and emails', () => {
+    assert.match(substitute('{{$timestamp}}', {}), /^\d{10}$/);
+    assert.ok(!Number.isNaN(Date.parse(substitute('{{ $isoTimestamp }}', {}))));
+    assert.match(substitute('{{$randomInt}}', {}), /^\d{1,6}$/);
+    assert.match(substitute('{{$randomEmail}}', {}), /^user_[0-9a-f]{10}@example\.com$/);
+    // The names a Postman export carries.
+    assert.equal(isDynamicVar('$guid'), true);
+  });
+
+  await t.test('leave an unknown $name alone, and let a defined var win', () => {
+    assert.equal(substitute('{{$nope}}', {}), '{{$nope}}');
+    assert.equal(substitute('{{$uuid}}', { $uuid: 'fixed' }), 'fixed');
+  });
+});
+
+test('basic auth', async (t) => {
+  await t.test('keeps user:password apart until it is sent', () => {
+    const pair = authHeader({ type: 'basic', username: '{{u}}', password: 'p' } as Auth);
+    assert.deepEqual(pair, { name: 'Authorization', value: '{{u}}:p', scheme: 'basic' });
+  });
+
+  await t.test('encodes after substitution, as UTF-8', () => {
+    const pair = authHeader({ type: 'basic', username: '{{u}}', password: 'pä' } as Auth)!;
+    assert.equal(authValue(pair, { u: 'me' }), `Basic ${Buffer.from('me:pä').toString('base64')}`);
+  });
+
+  await t.test('sends nothing with neither half filled in', () => {
+    assert.equal(authHeader({ type: 'basic', username: '', password: ' ' } as Auth), null);
+  });
+
+  await t.test('leaves other schemes as plain substitution', () => {
+    assert.equal(authValue({ name: 'X-Key', value: '{{k}}' }, { k: 'v' }), 'v');
   });
 });

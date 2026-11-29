@@ -25,7 +25,7 @@ export interface Row {
 }
 
 // ---- Auth ----
-export type AuthType = 'inherit' | 'none' | 'bearer' | 'apikey';
+export type AuthType = 'inherit' | 'none' | 'bearer' | 'apikey' | 'basic';
 
 export interface BearerAuth {
   type: 'bearer';
@@ -38,10 +38,18 @@ export interface ApiKeyAuth {
   header: string;
   value: string;
 }
+// HTTP Basic: the two halves are kept apart, with {{vars}} in either, and only
+// joined and base64-encoded once they have been substituted — encoding the
+// template would send the braces.
+export interface BasicAuth {
+  type: 'basic';
+  username: string;
+  password: string;
+}
 export interface InheritAuth { type: 'inherit' }
 export interface NoneAuth { type: 'none' }
 
-export type Auth = BearerAuth | ApiKeyAuth | InheritAuth | NoneAuth;
+export type Auth = BearerAuth | ApiKeyAuth | BasicAuth | InheritAuth | NoneAuth;
 
 // A collection's default auth is either structured, or the legacy raw header
 // string, or '' for off.
@@ -51,6 +59,9 @@ export type CollectionAuth = Auth | string;
 export interface HeaderPair {
   name: string;
   value: string;
+  // 'basic' when value is the "user:password" template, still to be encoded
+  // once its {{vars}} are filled in (see authValue in resolve.ts).
+  scheme?: 'basic';
 }
 
 // ---- Folders ----
@@ -63,7 +74,9 @@ export interface Folder {
 }
 
 // ---- Requests ----
-export type BodyType = 'none' | 'json' | 'text' | 'form';
+// 'urlencoded' sends the text rows of `form` as application/x-www-form-urlencoded;
+// 'form' sends them (files included) as multipart/form-data.
+export type BodyType = 'none' | 'json' | 'text' | 'form' | 'urlencoded';
 
 // A named body variant. A request keeps several and sends activeBodyId's.
 export interface RequestBody {
@@ -127,6 +140,9 @@ export interface RunnableHttpRequest {
   // The older spelling of auth.type === 'none', still on requests saved before
   // a request could carry auth of its own.
   noAuth?: boolean;
+  // Absent means follow, as fetch does. false hands back the 3xx itself, so a
+  // redirect and its Location header can be asserted on.
+  followRedirects?: boolean;
   vars?: Row[];
   script?: string;
 }
@@ -208,6 +224,8 @@ export interface InlineRequest {
   bodyType: InlineBodyType;
   body: string;
   auth: Auth;
+  // Stored only when false; see RunnableHttpRequest.
+  followRedirects?: boolean;
 }
 
 // Where an extraction or assertion reads from, for a step that sent a request.
@@ -224,7 +242,8 @@ export interface Extraction {
 }
 
 export type AssertOp =
-  | 'eq' | 'neq' | 'contains' | 'matches' | 'lt' | 'gt' | 'exists' | 'missing';
+  | 'eq' | 'neq' | 'contains' | 'not_contains' | 'matches'
+  | 'lt' | 'gt' | 'lte' | 'gte' | 'exists' | 'missing' | 'type';
 
 export interface Assertion {
   source?: ValueSource;
@@ -252,6 +271,13 @@ export interface Overrides {
   body?: string;
 }
 
+// Run a failing step again, up to `times` more attempts, `intervalMs` apart —
+// for what only becomes true after a while: a job finishing, a row replicating.
+export interface Retry {
+  times: number;
+  intervalMs: number;
+}
+
 export interface Step {
   id: string;
   name: string;
@@ -266,6 +292,7 @@ export interface Step {
   enabled: boolean;
   // Teardown: runs even after an earlier step failed.
   always: boolean;
+  retry?: Retry;
   // Run only when every one of these holds; otherwise the step is skipped,
   // which is not a failure. Absent on steps saved before there were any.
   when?: Condition[];
@@ -293,6 +320,10 @@ export interface Flow {
   // and a saved request's own values, under whatever a step captures.
   vars: Row[];
   shell: FlowShell;
+  // Send each step the cookies earlier steps were given, per host, the way a
+  // browser would — a session-cookie login then carries through the run.
+  // Stored only when on.
+  cookieJar?: boolean;
   steps: Step[];
   updatedAt: string;
 }
@@ -313,6 +344,7 @@ export interface FlowInput {
   environmentId?: string | null;
   vars?: Row[];
   shell?: Partial<FlowShell>;
+  cookieJar?: boolean;
   steps?: StepInput[];
   updatedAt?: string;
   // Flows filed by a plain label, before folders existed. migrateFlowGroups
@@ -397,12 +429,15 @@ export interface ScriptResponse {
 export interface ScriptResult {
   ran: boolean;
   error?: string;
+  // What the script passed to console.log / info / warn / error, one entry per call.
+  logs?: string[];
 }
 
 // What a step's script reported back, as it appears in a run report.
 export interface ScriptReport {
   saved?: Vars;
   error?: string;
+  logs?: string[];
 }
 
 // Split by what actually ran, so a caller that asked for a shell test does not
@@ -461,6 +496,8 @@ export interface StepReport {
   always: boolean;
   ok: boolean;
   skipped?: string;
+  // How many tries the step took, when its retry made it take more than one.
+  attempts?: number;
   mode?: 'shell';
   error?: string;
   hint?: string;
@@ -493,4 +530,26 @@ export interface FlowReport {
   durationMs: number;
   steps: StepReport[];
   vars: Vars;
+  // Set once the run is kept in the flow's history.
+  runId?: string;
+}
+
+// One past run as the history lists it; the report itself is fetched by runId.
+export interface RunSummary {
+  runId: string;
+  flowId: string;
+  name: string;
+  ok: boolean;
+  startedAt: string;
+  durationMs: number;
+  steps: number;
+  failed: number;
+}
+
+// Several flows run one after another — a folder's worth, for a regression pass.
+export interface SuiteReport {
+  ok: boolean;
+  startedAt: string;
+  durationMs: number;
+  flows: FlowReport[];
 }

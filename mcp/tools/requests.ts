@@ -6,7 +6,7 @@ import { newId } from '../../server/ids.ts';
 import { requestAuthType } from '../../server/resolve.ts';
 import type { Auth, HttpRequest, ShellRequest } from '../../server/types.ts';
 import {
-  authIn, bodyVariants, findVariant, formFieldIn, formFromMcp, formOut, guessBodyType,
+  authFromMcp, authIn, bodyVariants, findVariant, formFieldIn, formFromMcp, formOut, guessBodyType,
   httpRequestIn, requireCollection,
   requireEnv, requireFolder, requireRequest, requireVariant, rowsToPlainObject, shapeResponse,
   toRows, variantReport, varsOut, varsToRows, varValue,
@@ -56,8 +56,9 @@ export function register(tool: Tool): void {
       body_name: body ? body.name : null,
       body: body ? body.content : '',
       // Kept whatever the type, since switching back to form brings them back;
-      // only sent when body_type is form.
+      // only sent when body_type is form (or urlencoded, text fields only).
       ...((r.form || []).some((f) => f.key) ? { form: formOut(r.form) } : {}),
+      ...(r.followRedirects === false ? { follow_redirects: false } : {}),
       ...(bodies.length > 1
         ? { body_variants: bodies.map((b) => ({ name: b.name, active: b.id === activeId })) }
         : {}),
@@ -77,18 +78,28 @@ export function register(tool: Tool): void {
     description:
       'Send an ad-hoc HTTP request through the backend, {{vars}} resolved from environment; ' +
       'body_type is guessed from the body; form sends multipart/form-data instead (file: an ' +
-      'absolute path on this machine). max_body_chars raises the body cap.',
+      'absolute path on this machine), or x-www-form-urlencoded with form_urlencoded. ' +
+      'follow_redirects:false answers with the 3xx itself. max_body_chars raises the body cap.',
     inputSchema: {
       method: z.string(),
       url: z.string(),
       headers: z.record(z.string(), z.string()).optional(),
       body: z.string().optional(),
       form: z.array(formFieldIn).optional(),
+      form_urlencoded: z.boolean().optional(),
+      follow_redirects: z.boolean().optional(),
+      auth: authIn.optional(),
       environment: z.string().optional(),
       max_body_chars: z.number().int().positive().optional(),
     },
-  }, async ({ method, url, headers, body, form, environment, max_body_chars }) => {
+  }, async ({
+    method, url, headers, body, form, form_urlencoded, follow_redirects, auth, environment,
+    max_body_chars,
+  }) => {
     if (form && body !== undefined) throw new Error('Pass either body or form, not both.');
+    if (form_urlencoded && form && form.some((f) => f.file !== undefined || f.file_id !== undefined)) {
+      throw new Error('A urlencoded form carries text fields only — send files as multipart (drop form_urlencoded).');
+    }
     if (environment) await requireEnv(environment);
     // Handed to the backend unresolved, as a request that simply isn't filed
     // anywhere: it substitutes {{vars}} and sets Content-Type for a JSON body,
@@ -102,9 +113,11 @@ export function register(tool: Tool): void {
       url,
       params: [],
       headers: toRows(headers),
-      bodyType: form ? 'form' : guessBodyType(body),
+      bodyType: form ? (form_urlencoded ? 'urlencoded' : 'form') : guessBodyType(body),
       bodies: [{ id: newId(), name: 'Default', content: body == null ? '' : body }],
       ...(form ? { form: await formFromMcp(form, undefined) } : {}),
+      ...(auth ? { auth: authFromMcp(auth) } : {}),
+      ...(follow_redirects === false ? { followRedirects: false } : {}),
       script: '',
     };
     record.activeBodyId = record.bodies![0]!.id;
@@ -144,7 +157,7 @@ export function register(tool: Tool): void {
       // The override would go out whatever the type says, which is not what
       // choosing among stored bodies means for a request that sends none.
       const type = request.bodyType || 'none';
-      if (type === 'none' || type === 'form') {
+      if (type === 'none' || type === 'form' || type === 'urlencoded') {
         throw new Error(
           `"${request.name}" has body_type ${type}, so no stored body is sent — `
           + 'set body_type json or text with save_request first, or pass overrides.body.',
@@ -173,10 +186,11 @@ export function register(tool: Tool): void {
     title: 'Save a request',
     description:
       'Add (no request_id) or update (request_id) an endpoint: name, method, url, headers, params, ' +
-      'body_type, body, form, folder_id, vars, auth, script. form is the multipart/form-data ' +
-      'fields, replaced whole: {key, value} for text, {key, file} to upload an absolute path on ' +
-      'this machine, {key, file_id} to keep an upload get_request reported; it implies ' +
-      'body_type form. On update every omitted field keeps its value, extra body variants ' +
+      'body_type, body, form, folder_id, vars, auth, script, follow_redirects. form is the ' +
+      'multipart/form-data fields, replaced whole: {key, value} for text, {key, file} to upload ' +
+      'an absolute path on this machine, {key, file_id} to keep an upload get_request reported; ' +
+      'it implies body_type form — or, with body_type urlencoded, text fields sent as ' +
+      'x-www-form-urlencoded. On update every omitted field keeps its value, extra body variants ' +
       'included; pass {} to clear headers/params/vars. See the instructions for {{dy_url}}, ' +
       'vars, auth and script.',
     inputSchema: {
@@ -188,13 +202,15 @@ export function register(tool: Tool): void {
         url: z.string(),
         headers: z.record(z.string(), z.string()).optional(),
         params: z.record(z.string(), z.string()).optional(),
-        body_type: z.enum(['none', 'json', 'text', 'form']).optional(),
+        body_type: z.enum(['none', 'json', 'text', 'form', 'urlencoded']).optional(),
         body: z.string().optional(),
         form: z.array(formFieldIn).optional(),
         folder_id: z.string().optional(),
         vars: z.record(z.string(), varValue).optional(),
         auth: authIn.optional(),
         script: z.string().optional(),
+        // false keeps a redirect as the answer, to assert on it and its Location.
+        follow_redirects: z.boolean().optional(),
       }),
     },
   }, async ({ collection_id, request }) => {
@@ -222,8 +238,12 @@ export function register(tool: Tool): void {
     // their uploaded files) already there, so rebuilding the record from
     // scratch would silently destroy them — as omitting folder_id already
     // avoids doing.
-    if (request.form && request.body_type && request.body_type !== 'form') {
-      throw new Error(`form is sent only with body_type form, not ${request.body_type}.`);
+    if (request.form && request.body_type && !['form', 'urlencoded'].includes(request.body_type)) {
+      throw new Error(`form is sent only with body_type form or urlencoded, not ${request.body_type}.`);
+    }
+    if (request.body_type === 'urlencoded'
+      && (request.form || []).some((f) => f.file !== undefined || f.file_id !== undefined)) {
+      throw new Error('A urlencoded body carries text fields only — use body_type form for files.');
     }
     // Uploaded before anything is written, so an unreadable path leaves the
     // stored request as it was.
@@ -269,9 +289,12 @@ export function register(tool: Tool): void {
       // rewritten keeps one live answer per request rather than a stale
       // boolean sitting next to the type that replaced it.
       auth: request.auth !== undefined
-        ? (request.auth as Auth)
+        ? authFromMcp(request.auth)
         : (prev && prev.auth ? prev.auth : { type: requestAuthType(prev) } as Auth),
       noAuth: undefined,
+      followRedirects: request.follow_redirects !== undefined
+        ? (request.follow_redirects ? undefined : false)
+        : (prev ? prev.followRedirects : undefined),
       // The script the backend runs after the response. Omitting it keeps the
       // one already saved, the way every other field here behaves — pass '' to
       // remove it.

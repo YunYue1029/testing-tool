@@ -22,11 +22,14 @@ process.env.DATA_DIR = DATA_DIR;
 // already resolved it. Importing the two modules dynamically, at the point the old
 // require() sat, keeps the original ordering: env var first, store second.
 const { ensureDirs, collections, environments, flows } = await import('./store.ts');
-const { runFlow } = await import('./flow.ts');
+const { runFlow, runSuite } = await import('./flow.ts');
 const { SendError } = await import('./runner.ts');
 
 // ---- a target API to point the flow at ----
 let deleted: string[] = [];
+// How many times /eventually has been asked since the last reset; it answers
+// 404 until the third.
+let eventually = 0;
 // A response whose headers have gone out but whose body never finishes, and a
 // way to know it has reached that point. Held open until the tests end, so the
 // target can close.
@@ -51,6 +54,32 @@ const target = http.createServer((req, res) => {
   if (req.method === 'DELETE' && url === '/widgets/w7') { deleted.push('w7'); return send(200, { ok: true }); }
   if (req.method === 'GET' && url === '/widgets/boom') return send(500, { error: 'nope' });
   if (req.method === 'GET' && url === '/echo') return send(200, { auth: req.headers.authorization || null });
+  if (req.method === 'GET' && url === '/eventually') {
+    eventually += 1;
+    return eventually >= 3 ? send(200, { done: true }) : send(404, { done: false });
+  }
+  if (req.method === 'GET' && url === '/moved') {
+    res.writeHead(302, { location: '/widgets/w7' });
+    return res.end();
+  }
+  if (req.method === 'POST' && url === '/login-cookie') {
+    res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'session=s1; HttpOnly; Path=/' });
+    return res.end('{}');
+  }
+  if (req.method === 'POST' && url === '/logout') {
+    res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'session=; Max-Age=0; Path=/' });
+    return res.end('{}');
+  }
+  if (req.method === 'GET' && url === '/whoami') return send(200, { cookie: req.headers.cookie || null });
+  if (req.method === 'GET' && url === '/items') {
+    return send(200, { items: [{ id: 'w6', tag: 'old' }, { id: 'w7', tag: 'new', meta: { by: 'me' } }] });
+  }
+  if (req.method === 'POST' && url === '/form') {
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => send(200, { type: req.headers['content-type'] || null, raw }));
+    return undefined;
+  }
   return send(404, { error: 'no route' });
 });
 
@@ -96,6 +125,15 @@ test.before(async () => {
       request('read', 'GET', '{{dy_url}}/{{widget_id}}'),
       request('remove', 'DELETE', '{{dy_url}}/{{widget_id}}'),
       request('boom', 'GET', '{{dy_url}}/boom'),
+      request('form', 'POST', '{{base_url}}/form', {
+        folderId: null,
+        bodyType: 'urlencoded',
+        form: [
+          { key: 'name', type: 'text', value: '{{who}} & co' },
+          { key: 'off', type: 'text', value: 'x', enabled: false },
+        ],
+      }),
+      request('moved', 'GET', '{{base_url}}/moved', { folderId: null, followRedirects: false }),
       // A login-shaped request: its own script captures a token.
       request('login', 'POST', '{{dy_url}}/', {
         ...body('{"name":"thing"}'),
@@ -748,4 +786,198 @@ test('a run variable reaches a command in a session the same way', async () => {
     step('remove', { always: true }),
   ]);
   assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+});
+
+// A step typed straight in, for the tests below that only need a URL.
+const inline = (name: string, url: string, extra: Partial<StepInput> = {}, req: Record<string, unknown> = {}): StepInput => ({
+  name, mode: 'inline', request: { method: 'GET', url: `{{base_url}}${url}`, ...req }, ...extra,
+});
+
+test('a step only runs when its conditions hold', async (t) => {
+  // Get-or-create: the lookup finds nothing, so the create runs; the second
+  // create's condition no longer holds once the first has captured an id.
+  const report = await run('when', [
+    inline('lookup', '/items', { extract: [{ var: 'found', from: 'body', path: 'items[id=nope].id' }] }),
+    inline('create', '/widgets', {
+      when: [{ var: 'found', op: 'missing' }],
+      extract: [{ var: 'found', from: 'body', path: 'data.id' }],
+    }, { method: 'POST' }),
+    inline('create again', '/widgets', { when: [{ var: 'found', op: 'missing' }] }, { method: 'POST' }),
+    inline('only for w7', '/widgets/{{found}}', {
+      when: [{ var: 'found', op: 'eq', value: 'w7' }],
+      assert: [{ source: 'status', op: 'eq', value: '200' }],
+    }),
+  ]);
+
+  await t.test('a lookup that found nothing lets the create run', () => {
+    assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+    assert.equal(report.steps[1]!.skipped, undefined);
+    assert.equal(report.steps[1]!.status, 201);
+  });
+
+  await t.test('a condition that no longer holds skips the step, which is not a failure', () => {
+    assert.match(report.steps[2]!.skipped!, /only runs when found missing, and it is "w7"/);
+    assert.equal(report.steps[2]!.ok, true);
+  });
+
+  await t.test('eq against a captured value runs the step it names', () => {
+    assert.equal(report.steps[3]!.status, 200);
+  });
+});
+
+test('a failing step is retried until it passes', async (t) => {
+  await t.test('and reports how many attempts it took', async () => {
+    eventually = 0;
+    const report = await run('retry', [inline('wait', '/eventually', {
+      retry: { times: 3, intervalMs: 10 },
+      assert: [{ source: 'status', op: 'eq', value: '200' }],
+    })]);
+    assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+    assert.equal(report.steps[0]!.attempts, 3);
+  });
+
+  await t.test('gives up once the attempts run out', async () => {
+    eventually = -100;
+    const report = await run('retry-out', [inline('wait', '/eventually', {
+      retry: { times: 2, intervalMs: 0 },
+      assert: [{ source: 'status', op: 'eq', value: '200' }],
+    })]);
+    assert.equal(report.ok, false);
+    assert.equal(report.steps[0]!.attempts, 3);
+    assert.equal(eventually, -97);
+  });
+
+  await t.test('does not retry a step that cannot run at all', async () => {
+    const report = await run('retry-broken', [{ name: 'empty', mode: 'inline', request: { url: '' }, retry: { times: 5, intervalMs: 0 } }]);
+    assert.equal(report.steps[0]!.attempts, undefined);
+    assert.match(report.steps[0]!.error!, /no URL yet/);
+  });
+});
+
+test('an HTTP step gives up at its own timeout', async () => {
+  const report = await run('timeout', [inline('slow', '/slow-body', { timeout: 150 })]);
+  assert.equal(report.ok, false);
+  assert.match(report.steps[0]!.error!, /No response within 0.15s/);
+});
+
+test('the cookie jar', async (t) => {
+  const steps = [
+    inline('login', '/login-cookie', {}, { method: 'POST' }),
+    inline('whoami', '/whoami', { extract: [{ var: 'cookie', from: 'body', path: 'cookie' }] }),
+    inline('logout', '/logout', {}, { method: 'POST' }),
+    inline('whoami after', '/whoami', { extract: [{ var: 'after', from: 'body', path: 'cookie' }] }),
+  ];
+
+  await t.test('carries a session cookie to the steps after it, and drops a cleared one', async () => {
+    const flow = await flows.save({ name: 'jar', cookieJar: true, steps });
+    const report = await runFlow(flow, { environmentId: ENV });
+    assert.equal(report.vars.cookie, 'session=s1');
+    assert.equal(report.vars.after, '');
+  });
+
+  await t.test('stays off unless the flow asks for it', async () => {
+    const report = await run('no-jar', steps);
+    assert.equal(report.vars.cookie, '');
+  });
+
+  await t.test('never overrides a Cookie header the step sets itself', async () => {
+    const flow = await flows.save({
+      name: 'jar-own',
+      cookieJar: true,
+      steps: [steps[0]!, inline('own', '/whoami', {
+        extract: [{ var: 'cookie', from: 'body', path: 'cookie' }],
+      }, { headers: [{ key: 'Cookie', value: 'mine=1', enabled: true }] })],
+    });
+    const report = await runFlow(flow, { environmentId: ENV });
+    assert.equal(report.vars.cookie, 'mine=1');
+  });
+});
+
+test('a run can start from values handed to it', async () => {
+  const flow = await flows.save({ name: 'seeded', steps: [step('read', { assert: [{ source: 'status', op: 'eq', value: '200' }] })] });
+  const report = await runFlow(flow, { environmentId: ENV, vars: { widget_id: 'w7' } });
+  assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+});
+
+test('a redirect is followed unless the request says not to', async (t) => {
+  await t.test('a saved request that keeps it answers with the 302 itself', async () => {
+    const report = await run('redirect', [step('moved', {
+      assert: [
+        { source: 'status', op: 'eq', value: '302' },
+        { source: 'header', path: 'location', op: 'eq', value: '/widgets/w7' },
+      ],
+    })]);
+    assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+  });
+
+  await t.test('an inline step follows by default and can refuse', async () => {
+    const report = await run('redirect-inline', [
+      inline('follow', '/moved', { assert: [{ source: 'body', path: 'data.id', op: 'eq', value: 'w7' }] }),
+      inline('keep', '/moved', { assert: [{ source: 'status', op: 'eq', value: '302' }] }, { followRedirects: false }),
+    ]);
+    assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+  });
+});
+
+test('a urlencoded body sends its enabled text rows, encoded', async () => {
+  const flow = await flows.save({
+    name: 'urlencoded', vars: [{ key: 'who', value: 'Ann' }], steps: [step('form')],
+  });
+  const report = await runFlow(flow, { environmentId: ENV });
+  const echoed = JSON.parse(report.steps[0]!.response!.body);
+  assert.equal(echoed.type, 'application/x-www-form-urlencoded');
+  assert.equal(echoed.raw, 'name=Ann+%26+co');
+});
+
+test('basic auth goes out encoded', async () => {
+  const report = await run('basic', [inline('echo', '/echo', {
+    extract: [{ var: 'auth', from: 'body', path: 'auth' }],
+  }, { auth: { type: 'basic', username: '{{tok}}', password: 'pw' } })]);
+  assert.equal(report.vars.auth, `Basic ${Buffer.from('secret:pw').toString('base64')}`);
+});
+
+test('checks read objects, filters and the environment', async (t) => {
+  const report = await run('objects', [
+    inline('list', '/items', {
+      extract: [
+        { var: 'meta', from: 'body', path: 'items[id=w7].meta' },
+        { var: 'last', from: 'body', path: 'items[-1].tag' },
+      ],
+      assert: [
+        { source: 'body', path: 'items', op: 'contains', value: '{"id":"w7","tag":"new"}' },
+        // {{tok}} is an environment variable, not one the run captured.
+        { source: 'body', path: 'items', op: 'not_contains', value: '{"id":"{{tok}}"}' },
+        { source: 'body', path: 'items', op: 'type', value: 'array' },
+      ],
+      script: "console.log('items', res.json().items.length); expect(true, 'ran')",
+    }),
+  ]);
+
+  await t.test('passes', () => {
+    assert.equal(report.ok, true, JSON.stringify(report.steps, null, 2));
+  });
+
+  await t.test('captures an object as its JSON', () => {
+    assert.equal(report.vars.meta, '{"by":"me"}');
+    assert.equal(report.vars.last, 'new');
+  });
+
+  await t.test('keeps what the script logged, without failing the step', () => {
+    assert.deepEqual(report.steps[0]!.script, { logs: ['items 2'] });
+  });
+});
+
+test('runSuite runs every flow, the ones after a failure included', async () => {
+  const good = await flows.save({ name: 'good', steps: [inline('ok', '/items')] });
+  const bad = await flows.save({
+    name: 'bad', steps: [inline('boom', '/widgets/boom', { assert: [{ source: 'status', op: 'eq', value: '200' }] })],
+  });
+  const kept: string[] = [];
+  const suite = await runSuite([bad, good], {
+    environmentId: ENV,
+    onReport: (r) => { kept.push(r.name); },
+  });
+  assert.equal(suite.ok, false);
+  assert.deepEqual(suite.flows.map((r) => [r.name, r.ok]), [['bad', false], ['good', true]]);
+  assert.deepEqual(kept, ['bad', 'good']);
 });

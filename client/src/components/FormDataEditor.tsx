@@ -27,10 +27,12 @@ interface FormDataEditorProps {
   onChange: (rows: FormRow[]) => void;
   vars: Vars;
   onUploadFile: (file: File) => Promise<FileMeta>;
+  // A urlencoded body: the same rows, text only — a file has no place in it.
+  textOnly?: boolean;
 }
 
 export default function FormDataEditor(
-  { rows, onChange, vars, onUploadFile }: FormDataEditorProps,
+  { rows, onChange, vars, onUploadFile, textOnly = false }: FormDataEditorProps,
 ) {
   const { shown, untouched, keyOf, update, remove } =
     useRowList<FormRow, FormRowPatch>(rows, onChange, emptyFormRow());
@@ -70,7 +72,7 @@ export default function FormDataEditor(
                 onChange={(e) => update(i, { key: e.target.value })}
               />
             </td>
-            <td className="form-type">
+            {!textOnly && <td className="form-type">
               <select
                 value={row.type === 'file' ? 'file' : 'text'}
                 onChange={(e) => update(i, {
@@ -85,9 +87,9 @@ export default function FormDataEditor(
                 <option value="text">Text</option>
                 <option value="file">File</option>
               </select>
-            </td>
+            </td>}
             <td>
-              {row.type === 'file' ? (
+              {row.type === 'file' && !textOnly ? (
                 <div className="form-file">
                   <button
                     className="btn-secondary"
@@ -120,7 +122,7 @@ export default function FormDataEditor(
               ) : (
                 <VarField
                   vars={vars}
-                  value={row.value}
+                  value={row.value || ''}
                   placeholder="Value"
                   onChange={(e) => update(i, { value: e.target.value })}
                 />

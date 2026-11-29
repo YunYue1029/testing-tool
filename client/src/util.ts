@@ -8,7 +8,9 @@ import type {
   HttpRequest, InlineRequest, Overrides, RequestBody, Row, SavedRequest,
   ShellRequest, Vars,
 } from './types.ts';
-import { authHeader, folderPath, requestAuthType, substitute } from '../../server/resolve.ts';
+import {
+  authHeader, folderPath, ownsAuth, requestAuthType, substitute,
+} from '../../server/resolve.ts';
 import { newId } from '../../server/ids.ts';
 
 export { newId } from '../../server/ids.ts';
@@ -17,7 +19,7 @@ export { newId } from '../../server/ids.ts';
 export {
   VAR_RE, DEFAULT_BASE_URL, substitute, rowsToObject, requestVars, collapseSlashes,
   folderChain, folderPath, folderWithDescendants, dyUrl, composeUrl, buildUrl,
-  authHeader, requestAuthType, applyCollectionBaseUrl, baseUrlVar,
+  authHeader, requestAuthType, applyCollectionBaseUrl, baseUrlVar, isDynamicVar,
 } from '../../server/resolve.ts';
 
 // ---- Showing a response (shared by the response panel and a flow's steps) ----
@@ -350,6 +352,7 @@ export function authFormState(
 ): AuthForm {
   const base: AuthForm = {
     type: fallback, token: '{{token}}', prefix: 'Bearer', header: 'X-API-Key', value: '{{token}}',
+    username: '{{username}}', password: '{{password}}',
   };
   if (!auth) return base;
   if (typeof auth === 'string') {
@@ -366,6 +369,7 @@ export function authFormState(
 export function authToStore(form: AuthForm): Auth {
   if (form.type === 'bearer') return { type: 'bearer', token: form.token, prefix: form.prefix };
   if (form.type === 'apikey') return { type: 'apikey', header: form.header, value: form.value };
+  if (form.type === 'basic') return { type: 'basic', username: form.username, password: form.password };
   return { type: form.type as 'inherit' | 'none' };
 }
 
@@ -383,7 +387,7 @@ export function describeAuth(
 ): AuthDescription {
   const ca = authHeader(collection && collection.auth);
   const type = requestAuthType(request);
-  const ra = type === 'bearer' || type === 'apikey' ? authHeader(request.auth) : null;
+  const ra = ownsAuth(type) ? authHeader(request.auth) : null;
 
   // The header this request is aiming at, so a row on the Headers tab that
   // fills it in directly can be recognised as taking over.
@@ -410,7 +414,16 @@ export function describeAuth(
   else if (ca) info = { source: 'collection', headerName: ca.name, expr: ca.value };
   else return nothing('none');
 
+  // Basic goes out encoded; what is worth showing is the user:password it
+  // encodes, and whether that resolves.
+  const basic = (info.source === 'own' ? ra : info.source === 'collection' ? ca : null)?.scheme === 'basic';
   const value = substitute(info.expr, vars);
+  if (basic) {
+    const missing = unresolvedVarNames(value);
+    return {
+      ...info, expr: `Basic base64(${info.expr})`, resolved: value !== ':' && missing.length === 0, missing,
+    };
+  }
   const missing = unresolvedVarNames(value);
   return { ...info, resolved: !!value.trim() && missing.length === 0, missing };
 }

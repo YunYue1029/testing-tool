@@ -5,8 +5,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import type {
   Auth, AuthType, Collection, CollectionInput, Environment, EnvironmentInput,
-  FileMeta, Flow, FlowInput, Folder, InlineBodyType, InlineRequest, Row,
-  SavedRequest, Step, StepInput, StoredFile,
+  FileMeta, Flow, FlowInput, FlowReport, Folder, InlineBodyType, InlineRequest, Retry, Row,
+  RunSummary, SavedRequest, Step, StepInput, StoredFile,
 } from './types.ts';
 import { newId } from './ids.ts';
 
@@ -17,6 +17,8 @@ const COLLECTIONS_DIR = path.join(DATA_DIR, 'collections');
 const ENVIRONMENTS_DIR = path.join(DATA_DIR, 'environments');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const FLOWS_DIR = path.join(DATA_DIR, 'flows');
+// The last few runs of each flow, one directory per flow.
+const RUNS_DIR = path.join(DATA_DIR, 'runs');
 const BASE_URLS_FILE = path.join(DATA_DIR, 'base_urls.json');
 // Flow folders live in one file rather than inside the flows: a folder outlives
 // the flows in it (an empty one is still a place to put the next flow), and the
@@ -56,6 +58,7 @@ async function ensureDirs(): Promise<void> {
   await fs.mkdir(ENVIRONMENTS_DIR, { recursive: true });
   await fs.mkdir(UPLOADS_DIR, { recursive: true });
   await fs.mkdir(FLOWS_DIR, { recursive: true });
+  await fs.mkdir(RUNS_DIR, { recursive: true });
 }
 
 // What comes back out of a JSON file is whatever was written into it; the
@@ -80,12 +83,14 @@ function bumpRev(): void { revision.rev += 1; }
 // Atomic write: write to a temp file in the same directory, then rename over
 // the target (rename within one filesystem is atomic), so readers never see a
 // half-written file. The temp name doesn't end in .json, so listFrom skips it.
-async function writeJson(file: string, data: unknown): Promise<void> {
+// `quiet` leaves the revision alone, for what no open tab shows from the poll
+// (run history) — counting it would send every tab reloading after every run.
+async function writeJson(file: string, data: unknown, { quiet = false } = {}): Promise<void> {
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
   try {
     await fs.rename(tmp, file);
-    bumpRev();
+    if (!quiet) bumpRev();
   } catch (err) {
     await fs.unlink(tmp).catch(() => {});
     throw err;
@@ -107,7 +112,14 @@ function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function listFrom<T>(dir: string): Promise<T[]> {
+// What a store makes of a record read off disk: the stored shape, or null for
+// something that is not a record at all. The file name is its id.
+type Normalize<T> = (raw: unknown, id: string) => T | null;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+
+async function listFrom<T>(dir: string, normalize?: Normalize<T>): Promise<T[]> {
   let files: string[];
   try {
     files = await fs.readdir(dir);
@@ -120,7 +132,11 @@ async function listFrom<T>(dir: string): Promise<T[]> {
   await Promise.all(names.map(async (f, i) => {
     const file = path.join(dir, f);
     try {
-      items[i] = await readJson<T | null>(file, null);
+      const raw = await readJson<unknown>(file, null);
+      if (raw == null) return;
+      const rec = normalize ? normalize(raw, f.slice(0, -5)) : raw as T;
+      if (rec == null) console.error(`${file} is not a record, skipping it`);
+      items[i] = rec;
     } catch (err) {
       // One file left half-edited by hand must not take every list endpoint
       // down with it; say which one and carry on without it.
@@ -134,8 +150,19 @@ async function listFrom<T>(dir: string): Promise<T[]> {
 // A directory of <id>.json records, which is what each of the three stores
 // below is. Reading, listing and removing are the same for all of them; what
 // differs is the shape a save normalises to, which each store keeps for itself.
-function jsonDir<T>(dir: string, lockPrefix: string) {
+// Every read goes through `normalize`, so a hand-edited or older file reaches
+// the rest of the server in the shape the types promise — missing lists come
+// back empty, a stray value of the wrong type comes back as its default — and
+// something that is not a record at all is skipped with a line in the log, the
+// way a file that is not JSON already was. Nothing is written back: a read
+// never changes the file.
+function jsonDir<T>(dir: string, lockPrefix: string, normalize?: Normalize<T>) {
   const file = (id: string): string => path.join(dir, `${id}.json`);
+  const read = async (id: string): Promise<T | null> => {
+    const raw = await readJson<unknown>(file(id), null);
+    if (raw == null) return null;
+    return normalize ? normalize(raw, id) : raw as T;
+  };
   const lock = <R>(id: string, fn: () => Promise<R>): Promise<R> => withLock(`${lockPrefix}:${id}`, fn);
   return {
     file,
@@ -147,9 +174,9 @@ function jsonDir<T>(dir: string, lockPrefix: string) {
       if (!isSafeId(supplied)) throw new InvalidId(supplied);
       return supplied;
     },
-    list: (): Promise<T[]> => listFrom<T>(dir),
-    get: (id: string): Promise<T | null> =>
-      (isSafeId(id) ? readJson<T | null>(file(id), null) : Promise.resolve(null)),
+    read,
+    list: (): Promise<T[]> => listFrom<T>(dir, normalize),
+    get: (id: string): Promise<T | null> => (isSafeId(id) ? read(id) : Promise.resolve(null)),
     remove(id: string): Promise<boolean> {
       if (!isSafeId(id)) return Promise.resolve(false);
       return lock(id, async () => {
@@ -163,6 +190,27 @@ function jsonDir<T>(dir: string, lockPrefix: string) {
         }
       });
     },
+  };
+}
+
+const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const records = <R>(v: unknown): R[] =>
+  (Array.isArray(v) ? v.filter((x) => isRecord(x) && typeof x.id === 'string') as R[] : []);
+
+// A collection as read off disk. Requests are kept as they are beyond being
+// records with an id — their shape is the editor's to bring up to date (see
+// normalizeRequest on the client), and it already knows every older one.
+function readCollection(raw: unknown, id: string): Collection | null {
+  if (!isRecord(raw)) return null;
+  return {
+    ...shapeCollection({
+      ...raw,
+      name: str(raw.name),
+      baseUrl: str(raw.baseUrl),
+      folders: records<Folder>(raw.folders),
+      requests: records<SavedRequest>(raw.requests),
+    } as CollectionInput, id),
+    updatedAt: str(raw.updatedAt),
   };
 }
 
@@ -190,7 +238,7 @@ type CollectionMutator =
   (cur: Collection) => CollectionInput | null | Promise<CollectionInput | null>;
 
 // ---- Collections ----
-const collectionFiles = jsonDir<Collection>(COLLECTIONS_DIR, 'col');
+const collectionFiles = jsonDir<Collection>(COLLECTIONS_DIR, 'col', readCollection);
 const collections = {
   list: collectionFiles.list,
   get: collectionFiles.get,
@@ -214,7 +262,7 @@ const collections = {
     if (!isSafeId(id)) return Promise.resolve(null);
     return collectionFiles.lock(id, async () => {
       const file = collectionFiles.file(id);
-      const current = await readJson<Collection | null>(file, null);
+      const current = await collectionFiles.read(id);
       if (!current) return null;
       const next = await mutate(current);
       if (!next) return null;
@@ -227,7 +275,27 @@ const collections = {
 };
 
 // ---- Environments ----
-const environmentFiles = jsonDir<Environment>(ENVIRONMENTS_DIR, 'env');
+// Values are strings everywhere they are substituted; a hand-edited 8000 is
+// read as "8000" rather than reaching String.replace as a number.
+function readEnvironment(raw: unknown, id: string): Environment | null {
+  if (!isRecord(raw)) return null;
+  const variables: Record<string, string> = {};
+  if (isRecord(raw.variables)) {
+    for (const [k, v] of Object.entries(raw.variables)) {
+      if (v != null && typeof v !== 'object') variables[k] = String(v);
+    }
+  }
+  return {
+    id,
+    name: str(raw.name, 'Untitled Environment'),
+    variables,
+    disabled: Array.isArray(raw.disabled) ? raw.disabled.filter((k): k is string => typeof k === 'string') : [],
+    ...(raw.isDefault === true ? { isDefault: true } : {}),
+    updatedAt: str(raw.updatedAt),
+  };
+}
+
+const environmentFiles = jsonDir<Environment>(ENVIRONMENTS_DIR, 'env', readEnvironment);
 const environments = {
   list: environmentFiles.list,
   get: environmentFiles.get,
@@ -303,7 +371,7 @@ const environments = {
 // script (the step's own script already runs after the response).
 const STEP_MODES = ['saved', 'inline', 'shell'] as const;
 const INLINE_BODY_TYPES = ['none', 'json', 'text'] as const;
-const AUTH_TYPES = ['inherit', 'none', 'bearer', 'apikey'] as const;
+const AUTH_TYPES = ['inherit', 'none', 'bearer', 'apikey', 'basic'] as const;
 
 function isStepMode(v: unknown): v is Step['mode'] {
   return typeof v === 'string' && (STEP_MODES as readonly string[]).includes(v);
@@ -331,6 +399,7 @@ function inlineAuth(a: Partial<Record<string, unknown>> | undefined): Auth {
     };
   }
   if (type === 'apikey') return { type, header: str(a?.header), value: str(a?.value) };
+  if (type === 'basic') return { type, username: str(a?.username), password: str(a?.password) };
   return { type };
 }
 
@@ -345,90 +414,134 @@ function inlineRequest(r: Partial<InlineRequest> | undefined): InlineRequest | u
     bodyType: isInlineBodyType(r.bodyType) ? r.bodyType : 'none',
     body: typeof r.body === 'string' ? r.body : '',
     auth: inlineAuth(r.auth as Partial<Record<string, unknown>> | undefined),
+    ...(r.followRedirects === false ? { followRedirects: false } : {}),
   };
 }
 
-const flowFiles = jsonDir<Flow>(FLOWS_DIR, 'flow');
+// How often a failing step may be tried again, and how long apart. Bounded:
+// a retry is for waiting on something that is about to happen, and a run that
+// can sit for hours is a run nobody can wait for.
+const MAX_RETRIES = 100;
+const MAX_RETRY_INTERVAL_MS = 60000;
+function shapeRetry(r: unknown): Retry | undefined {
+  if (!isRecord(r)) return undefined;
+  const times = Math.min(Math.floor(Number(r.times)), MAX_RETRIES);
+  if (!(times > 0)) return undefined;
+  const interval = Number(r.intervalMs);
+  return {
+    times,
+    intervalMs: interval >= 0 ? Math.min(interval, MAX_RETRY_INTERVAL_MS) : 1000,
+  };
+}
+
+// The stored shape of a flow. `stepId` names a step that arrived without one:
+// a fresh id on a save, a stable one on a read, where minting a new id on
+// every read would make the same step a different one each time it is opened.
+function shapeFlow(
+  flow: FlowInput,
+  id: string,
+  { updatedAt, stepId }: { updatedAt: string; stepId: (i: number) => string },
+): Flow {
+  return {
+    id,
+    name: typeof flow.name === 'string' && flow.name ? flow.name : 'Untitled Flow',
+    // What the flow is for, in the words of whoever wrote it. A name has room
+    // for "timezone" and not for which of the four timezone flows this is —
+    // and the one reading it months later is the one who needs telling.
+    description: typeof flow.description === 'string' ? flow.description : '',
+    // Which folder of the flow tree it sits in (null = the root). Unlike a
+    // collection's folders, these names carry no URL meaning — where a flow
+    // is filed says nothing about where its requests go.
+    folderId: typeof flow.folderId === 'string' && flow.folderId ? flow.folderId : null,
+    // Default environment for a run; the runner's own argument wins.
+    environmentId: typeof flow.environmentId === 'string' && flow.environmentId ? flow.environmentId : null,
+    // The flow's own variables, as rows so an unchecked one keeps its value.
+    vars: (Array.isArray(flow.vars) ? flow.vars : [])
+      .filter((r) => r && typeof r.key === 'string')
+      .map((r): Row => {
+        const byEnv = r.byEnv && typeof r.byEnv === 'object'
+          ? Object.fromEntries(Object.entries(r.byEnv)
+            .filter(([k, v]) => k && typeof v === 'string' && v !== ''))
+          : {};
+        return {
+          key: r.key,
+          value: typeof r.value === 'string' ? r.value : '',
+          ...(r.enabled === false ? { enabled: false } : {}),
+          ...(Object.keys(byEnv).length ? { byEnv } : {}),
+        };
+      }),
+    // What the flow's shell steps run in. One session by default — the same
+    // shell for every command in the run, so a cd or an export reaches the
+    // steps after it, which is what makes a sequence of commands worth
+    // splitting into steps at all. `cwd` is where that shell starts;
+    // session:false goes back to a fresh shell per command, for a flow whose
+    // commands should not be able to affect one another.
+    shell: {
+      session: isRecord(flow.shell) ? flow.shell.session !== false : true,
+      cwd: isRecord(flow.shell) && typeof flow.shell.cwd === 'string' ? flow.shell.cwd : '',
+    },
+    ...(flow.cookieJar === true ? { cookieJar: true } : {}),
+    steps: (Array.isArray(flow.steps) ? flow.steps : []).filter(isRecord).map((s: StepInput, i): Step => ({
+      id: typeof s.id === 'string' && s.id ? s.id : stepId(i),
+      name: s.name || '',
+      // Which of the three the step runs: a saved request, the one typed into
+      // `request` below, or the shell command in `command`. All are kept
+      // whichever is active, so switching between them doesn't discard the
+      // other's work.
+      mode: isStepMode(s.mode) ? s.mode : 'saved',
+      // In inline mode a collection is optional and contributes only its
+      // base_url and default auth — there is no folder, so {{dy_url}} is
+      // just {{base_url}}.
+      collectionId: s.collectionId || null,
+      requestId: s.requestId || null,
+      request: inlineRequest(s.request),
+      // Shell mode: the command line, and where and how long it may run.
+      // Kept as typed — {{vars}} are resolved at run time, not here.
+      command: typeof s.command === 'string' ? s.command : '',
+      cwd: typeof s.cwd === 'string' ? s.cwd : '',
+      timeout: Number(s.timeout) > 0 ? Number(s.timeout) : undefined,
+      enabled: s.enabled !== false,
+      // Teardown: runs even after an earlier step failed, so a flow that
+      // creates rows still deletes them.
+      always: s.always === true,
+      retry: shapeRetry(s.retry),
+      when: (Array.isArray(s.when) ? s.when : [])
+        .filter((c) => c && typeof c.var === 'string' && c.var.trim())
+        .map((c) => ({
+          var: c.var.trim(),
+          op: c.op || 'eq',
+          value: c.value == null ? '' : String(c.value),
+        })),
+      overrides: isRecord(s.overrides) ? s.overrides : undefined,
+      extract: Array.isArray(s.extract) ? s.extract.filter(isRecord) as Step['extract'] : [],
+      assert: Array.isArray(s.assert) ? s.assert.filter(isRecord) as Step['assert'] : [],
+      script: typeof s.script === 'string' ? s.script : '',
+    })),
+    updatedAt,
+  };
+}
+
+// A flow as read off disk. The legacy `group` label survives the read, because
+// migrateFlowGroups is what turns it into a folder and has to see it.
+function readFlow(raw: unknown, id: string): Flow | null {
+  if (!isRecord(raw)) return null;
+  const flow = shapeFlow(raw as FlowInput, id, {
+    updatedAt: str(raw.updatedAt),
+    stepId: (i) => `${id}-step${i + 1}`,
+  });
+  return typeof raw.group === 'string' ? { ...flow, group: raw.group } as Flow : flow;
+}
+
+const flowFiles = jsonDir<Flow>(FLOWS_DIR, 'flow', readFlow);
 const flows = {
   list: flowFiles.list,
   get: flowFiles.get,
   save(flow: FlowInput): Promise<Flow> {
     const id = flowFiles.idFor(flow.id);
-    const record: Flow = {
-      id,
-      name: flow.name || 'Untitled Flow',
-      // What the flow is for, in the words of whoever wrote it. A name has room
-      // for "timezone" and not for which of the four timezone flows this is —
-      // and the one reading it months later is the one who needs telling.
-      description: typeof flow.description === 'string' ? flow.description : '',
-      // Which folder of the flow tree it sits in (null = the root). Unlike a
-      // collection's folders, these names carry no URL meaning — where a flow
-      // is filed says nothing about where its requests go.
-      folderId: flow.folderId || null,
-      // Default environment for a run; the runner's own argument wins.
-      environmentId: flow.environmentId || null,
-      // The flow's own variables, as rows so an unchecked one keeps its value.
-      vars: (Array.isArray(flow.vars) ? flow.vars : [])
-        .filter((r) => r && typeof r.key === 'string')
-        .map((r): Row => {
-          const byEnv = r.byEnv && typeof r.byEnv === 'object'
-            ? Object.fromEntries(Object.entries(r.byEnv)
-              .filter(([k, v]) => k && typeof v === 'string' && v !== ''))
-            : {};
-          return {
-            key: r.key,
-            value: typeof r.value === 'string' ? r.value : '',
-            ...(r.enabled === false ? { enabled: false } : {}),
-            ...(Object.keys(byEnv).length ? { byEnv } : {}),
-          };
-        }),
-      // What the flow's shell steps run in. One session by default — the same
-      // shell for every command in the run, so a cd or an export reaches the
-      // steps after it, which is what makes a sequence of commands worth
-      // splitting into steps at all. `cwd` is where that shell starts;
-      // session:false goes back to a fresh shell per command, for a flow whose
-      // commands should not be able to affect one another.
-      shell: {
-        session: flow.shell ? flow.shell.session !== false : true,
-        cwd: typeof flow.shell?.cwd === 'string' ? flow.shell.cwd : '',
-      },
-      steps: (Array.isArray(flow.steps) ? flow.steps : []).map((s: StepInput): Step => ({
-        id: s.id || newId(),
-        name: s.name || '',
-        // Which of the three the step runs: a saved request, the one typed into
-        // `request` below, or the shell command in `command`. All are kept
-        // whichever is active, so switching between them doesn't discard the
-        // other's work.
-        mode: isStepMode(s.mode) ? s.mode : 'saved',
-        // In inline mode a collection is optional and contributes only its
-        // base_url and default auth — there is no folder, so {{dy_url}} is
-        // just {{base_url}}.
-        collectionId: s.collectionId || null,
-        requestId: s.requestId || null,
-        request: inlineRequest(s.request),
-        // Shell mode: the command line, and where and how long it may run.
-        // Kept as typed — {{vars}} are resolved at run time, not here.
-        command: typeof s.command === 'string' ? s.command : '',
-        cwd: typeof s.cwd === 'string' ? s.cwd : '',
-        timeout: Number(s.timeout) > 0 ? Number(s.timeout) : undefined,
-        enabled: s.enabled !== false,
-        // Teardown: runs even after an earlier step failed, so a flow that
-        // creates rows still deletes them.
-        always: s.always === true,
-        when: (Array.isArray(s.when) ? s.when : [])
-          .filter((c) => c && typeof c.var === 'string' && c.var.trim())
-          .map((c) => ({
-            var: c.var.trim(),
-            op: c.op || 'eq',
-            value: c.value == null ? '' : String(c.value),
-          })),
-        overrides: s.overrides && typeof s.overrides === 'object' ? s.overrides : undefined,
-        extract: Array.isArray(s.extract) ? s.extract : [],
-        assert: Array.isArray(s.assert) ? s.assert : [],
-        script: typeof s.script === 'string' ? s.script : '',
-      })),
+    const record = shapeFlow(flow, id, {
       updatedAt: new Date().toISOString(),
-    };
+      stepId: () => newId(),
+    });
     return flowFiles.lock(id, async () => {
       await writeJson(flowFiles.file(id), record);
       return record;
@@ -489,6 +602,60 @@ async function migrateFlowGroups(): Promise<{ folders: number; flows: number }> 
   }
   return { folders: added.length, flows: stale.length };
 }
+
+// ---- Run history ----
+// The last few full runs of each flow, kept so "it passed yesterday" can be
+// checked rather than remembered. A run report carries whatever the run was
+// given — tokens, cookies — so it stays under data/, which is never committed.
+const MAX_RUNS = 20;
+const runDir = (flowId: string): string => path.join(RUNS_DIR, flowId);
+
+function summarize(r: FlowReport): RunSummary {
+  return {
+    runId: r.runId || '',
+    flowId: r.flowId,
+    name: r.name,
+    ok: r.ok,
+    startedAt: r.startedAt,
+    durationMs: r.durationMs,
+    steps: r.steps.length,
+    failed: r.steps.filter((s) => !s.ok && !s.skipped).length,
+  };
+}
+
+const runs = {
+  // Keep a report, dropping the oldest past MAX_RUNS. Run ids are time-based
+  // (ids.ts), so their order is the order the runs happened in.
+  async save(report: FlowReport): Promise<FlowReport> {
+    if (!isSafeId(report.flowId)) return report;
+    const kept: FlowReport = { ...report, runId: newId() };
+    const dir = runDir(report.flowId);
+    await withLock(`runs:${report.flowId}`, async () => {
+      await fs.mkdir(dir, { recursive: true });
+      await writeJson(path.join(dir, `${kept.runId}.json`), kept, { quiet: true });
+      const names = (await fs.readdir(dir)).filter((f) => f.endsWith('.json')).sort();
+      for (const old of names.slice(0, Math.max(0, names.length - MAX_RUNS))) {
+        await fs.unlink(path.join(dir, old)).catch(() => {});
+      }
+    });
+    return kept;
+  },
+  // Newest first.
+  async list(flowId: string): Promise<RunSummary[]> {
+    if (!isSafeId(flowId)) return [];
+    const all = await listFrom<FlowReport>(runDir(flowId));
+    return all.map(summarize).sort((a, b) => (a.runId < b.runId ? 1 : -1));
+  },
+  get(flowId: string, runId: string): Promise<FlowReport | null> {
+    if (!isSafeId(flowId) || !isSafeId(runId)) return Promise.resolve(null);
+    return readJson<FlowReport | null>(path.join(runDir(flowId), `${runId}.json`), null);
+  },
+  // A deleted flow's history goes with it.
+  async removeFor(flowId: string): Promise<void> {
+    if (!isSafeId(flowId)) return;
+    await fs.rm(runDir(flowId), { recursive: true, force: true });
+  },
+};
 
 // ---- Saved base URLs ----
 // A plain pick-list of hosts to point a collection at. It is deliberately
@@ -585,5 +752,5 @@ const files = {
 
 export {
   ensureDirs, collections, environments, flows, flowFolders, migrateFlowGroups,
-  baseUrls, files, revision, isSafeId, InvalidId, DATA_DIR,
+  baseUrls, files, runs, revision, isSafeId, InvalidId, DATA_DIR,
 };

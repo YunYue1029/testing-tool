@@ -3,7 +3,7 @@ import {
   Decoration, EditorView, ViewPlugin, hoverTooltip,
 } from '@codemirror/view';
 import type { DecorationSet, ViewUpdate } from '@codemirror/view';
-import { VAR_RE } from '../util.ts';
+import { VAR_RE, isDynamicVar } from '../util.ts';
 import type { Vars } from '../types.ts';
 
 // The active environment, as the editor sees it: null where the editor has no
@@ -13,8 +13,9 @@ export const varsFacet = Facet.define<Vars | null, Vars | null>({
   combine: (values) => (values.length ? values[0]! : null),
 });
 
+// A dynamic {{$uuid}} always resolves — to something new each time.
 const has = (vars: Vars | null, name: string) =>
-  vars != null && Object.prototype.hasOwnProperty.call(vars, name);
+  vars != null && (Object.prototype.hasOwnProperty.call(vars, name) || isDynamicVar(name));
 
 function decorate(view: EditorView): DecorationSet {
   const vars = view.state.facet(varsFacet);
@@ -74,7 +75,9 @@ const tip = hoverTooltip((view, pos) => {
           const v = document.createElement('span');
           if (has(vars, name)) {
             v.className = 'var-tip-value';
-            v.textContent = String(vars[name]);
+            v.textContent = Object.prototype.hasOwnProperty.call(vars, name)
+              ? String(vars[name])
+              : 'generated fresh on every send';
           } else {
             v.className = 'var-tip-missing';
             v.textContent = 'not defined in active environment';

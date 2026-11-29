@@ -267,6 +267,9 @@ export default function FlowReportDoc({ flow, report, environmentName, reveal, d
                     {s.script?.error && (
                       <div className="pr-step-note pr-error">Script: {scrub(s.script.error)}</div>
                     )}
+                    {s.attempts && (
+                      <div className="pr-step-note">Took {s.attempts} attempts.</div>
+                    )}
                     {!!Object.keys(s.extracted || {}).length && (
                       <div className="pr-step-note">
                         Captured{' '}
