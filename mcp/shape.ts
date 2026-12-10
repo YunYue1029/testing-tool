@@ -7,7 +7,7 @@ import { api } from './api.ts';
 import { newId } from '../server/ids.ts';
 import type {
   Auth, Collection, CollectionAuth, Environment, Flow, Folder, FormRow, HttpRequest, HttpResponse,
-  InlineRequest, RequestBody, Row, SavedRequest, ShellResponse, StepInput,
+  InlineRequest, RequestBody, Row, SavedRequest, ShellResponse, Step, StepInput,
 } from '../server/types.ts';
 
 // ---- multipart/form-data fields ----
@@ -212,6 +212,11 @@ export const stepIn = z.object({
   mode: z.enum(['saved', 'inline', 'shell']).optional(),
   collection_id: z.string().optional(),
   request_id: z.string().optional(),
+  // Saved mode: the request's body variant this step sends, by name. Left
+  // out, the step keeps the one it already sends, or — new to this request —
+  // takes the one active right now. Either way it is pinned, so switching the
+  // active variant later does not change what the flow sends.
+  body_variant: z.string().optional(),
   // Same auth a saved request has. A login typed into a flow needs
   // {"type":"none"} for exactly the reason one saved does.
   inline: inlineIn.optional(),
@@ -387,6 +392,59 @@ export async function requireEnv(ref: string): Promise<Environment> {
   throw new Error(`Environment "${ref}" not found. Available: ${names}`);
 }
 
+// The collections a set of saved steps point at, each fetched once.
+function collectionCache() {
+  const seen = new Map<string, Promise<Collection | null>>();
+  return (id: string) => {
+    if (!seen.has(id)) seen.set(id, api.getCollection(id).catch(() => null));
+    return seen.get(id)!;
+  };
+}
+
+// Each pinned step's variant by name, keyed by step id — the name being what
+// save_flow takes back. A pin whose variant is gone is left out, so the next
+// save re-pins that step to the active variant rather than keeping a dead id.
+async function pinnedVariantNames(steps: Step[]): Promise<Map<string, string>> {
+  const names = new Map<string, string>();
+  const pinned = steps.filter((s) => s.mode === 'saved' && s.bodyId && s.collectionId && s.requestId);
+  if (!pinned.length) return names;
+  const getCollection = collectionCache();
+  for (const s of pinned) {
+    const c = await getCollection(s.collectionId!);
+    const r = c && c.requests.find((q) => q.id === s.requestId);
+    const b = r && r.kind !== 'shell' && (r.bodies || []).find((x) => x.id === s.bodyId);
+    if (b) names.set(s.id, b.name);
+  }
+  return names;
+}
+
+// Pin every saved step to a body variant: the one named, or failing that the
+// one it already sent (same step id, same request), or the request's active one.
+// Mutates `steps`, which stepsFromMcp built from `given` in the same order.
+export async function pinStepBodies(given: McpStep[], steps: StepInput[], prev: Flow | null) {
+  const getCollection = collectionCache();
+  const before = new Map((prev ? prev.steps : []).map((s) => [s.id, s]));
+  for (const [i, step] of steps.entries()) {
+    if (step.mode !== 'saved' || !step.collectionId || !step.requestId) continue;
+    const name = given[i]!.body_variant;
+    const c = await getCollection(step.collectionId);
+    const r = c && c.requests.find((q) => q.id === step.requestId);
+    if (!r || r.kind === 'shell') {
+      if (name) throw new Error(`Step ${i + 1}: body_variant needs a saved HTTP request to pick from.`);
+      continue;
+    }
+    const { bodies, activeId } = bodyVariants(r);
+    if (name) {
+      step.bodyId = requireVariant(r, bodies, name).id;
+      continue;
+    }
+    const old = step.id ? before.get(step.id) : undefined;
+    const kept = old && old.requestId === step.requestId && old.bodyId
+      && bodies.some((b) => b.id === old.bodyId) ? old.bodyId : undefined;
+    step.bodyId = kept || activeId;
+  }
+}
+
 // A flow as save_flow takes it, so get -> edit -> save needs no translation:
 // snake_case, headers and params as objects, the environment by name, and
 // every step carrying the id that keeps it the same step across the save.
@@ -394,6 +452,7 @@ export async function requireEnv(ref: string): Promise<Environment> {
 // come back the same through save_flow, and every step would repeat them.
 export async function flowOut(f: Flow, envs?: Environment[]) {
   const env = f.environmentId && envs ? envs.find((e) => e.id === f.environmentId) : undefined;
+  const variantNames = await pinnedVariantNames(f.steps || []);
   return {
     flow_id: f.id,
     name: f.name,
@@ -410,6 +469,7 @@ export async function flowOut(f: Flow, envs?: Environment[]) {
       mode: s.mode,
       ...(s.collectionId ? { collection_id: s.collectionId } : {}),
       ...(s.requestId ? { request_id: s.requestId } : {}),
+      ...(variantNames.has(s.id) ? { body_variant: variantNames.get(s.id)! } : {}),
       ...(s.request ? { inline: inlineToMcp(s.request) } : {}),
       ...(s.command ? { command: s.command } : {}),
       ...(s.cwd ? { cwd: s.cwd } : {}),

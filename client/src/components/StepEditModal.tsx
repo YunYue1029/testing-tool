@@ -6,7 +6,7 @@ import CodeEditor from './CodeEditor.tsx';
 import HelpTip from './HelpTip.tsx';
 import useRowList from '../useRowList.ts';
 import {
-  emptyInlineRequest, METHODS, fitToContent, isShellTest, copyableBody, withBodyOverride,
+  emptyInlineRequest, METHODS, fitToContent, isShellTest, withBodyOverride,
 } from '../util.ts';
 import type {
   Assertion, AssertOp, Collection, Condition, Extraction, InlineBodyType, InlineRequest, Step,
@@ -73,22 +73,32 @@ export default function StepEditModal(
 
   const set = (patch: Partial<Step>) => onChange({ ...step, ...patch });
 
-  // Copy the saved request's body onto the step — when a request is picked, and
-  // again every time this dialog is opened. A step borrows the request's frame
-  // (url, headers, auth, and any later fix to them) but sends a body of its own,
-  // so that trying something out under Tests does not rewrite what every flow
-  // pointing at that request sends. Between two openings the copy holds still;
-  // opening the step is the moment that says "I am looking at this now", and
-  // taking the copy again there keeps it in step without the flow having to
-  // watch Tests for changes.
+  // The body variants of the saved request this step points at, and the one
+  // the step is pinned to. Only a json or text body sends a variant; 'none'
+  // sends nothing and a form sends its fields as they stand under Tests.
+  const sendsVariant = !!savedHttp && (savedHttp.bodyType === 'json' || savedHttp.bodyType === 'text');
+  const variants = (savedHttp && savedHttp.bodies) || [];
+  const pinned = variants.find((b) => b.id === step.bodyId);
+
+  // Pin a step that has no variant yet to the one active under Tests — when a
+  // request is picked, and for a step saved before steps pinned one. From then
+  // on the step keeps it, so switching the active body under Tests to try
+  // something leaves the flow alone. Such an older step may carry a copy of
+  // the body taken back then; the variant that copy matches is the one it
+  // meant, and the copy is dropped for it.
   useEffect(() => {
-    const body = copyableBody(picked);
-    if (body === step.overrides?.body) return;
-    set({ overrides: withBodyOverride(step.overrides, body) });
-    // Deliberately not `picked`: the collections refetch on every save, and a
-    // new object each time would turn the copy back into following.
+    if (!savedHttp || step.bodyId || !variants.length) return;
+    const legacy = step.overrides?.body;
+    const match = legacy != null ? variants.find((b) => b.content === legacy) : undefined;
+    const active = variants.find((b) => b.id === savedHttp.activeBodyId) || variants[0]!;
+    set({
+      bodyId: (match || active).id,
+      ...(match ? { overrides: withBodyOverride(step.overrides, undefined) } : {}),
+    });
+    // Deliberately not `savedHttp`: the collections refetch on every save, and
+    // a new object each time would re-run this for nothing.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [step.mode, step.collectionId, step.requestId]);
+  }, [step.mode, step.collectionId, step.requestId, step.bodyId, !!savedHttp]);
   // Patch the request typed into a step, filling in the defaults for a step
   // saved before inline requests existed.
   const setInline = (patch: Partial<InlineRequest>) =>
@@ -176,7 +186,7 @@ export default function StepEditModal(
               title={inline
                 ? 'Optional — only lends this step its base URL and default auth'
                 : 'Which collection the request lives in'}
-              onChange={(e) => set({ collectionId: e.target.value || null, requestId: null })}
+              onChange={(e) => set({ collectionId: e.target.value || null, requestId: null, bodyId: undefined })}
             >
               <option value="">{inline ? 'No collection' : 'Collection…'}</option>
               {collections.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -186,7 +196,7 @@ export default function StepEditModal(
             <select
               value={step.requestId || ''}
               disabled={!step.collectionId}
-              onChange={(e) => set({ requestId: e.target.value || null })}
+              onChange={(e) => set({ requestId: e.target.value || null, bodyId: undefined })}
             >
               <option value="">Request…</option>
               <RequestOptions collections={collections} collectionId={step.collectionId} />
@@ -204,19 +214,50 @@ export default function StepEditModal(
           </div>
         )}
 
-        {/* The body this step will actually send: its own copy of the request's,
-            taken when the request was picked and taken again whenever this
-            dialog is opened. Shown rather than offered for editing, exactly as
-            the command above is — the body is written under Tests, and one body
-            in two places is one too many. What the copy buys is that trying
-            something out there does not rewrite every flow that points at it. */}
+        {/* Which of the request's bodies this step sends. The text is shown,
+            not edited: it is written under Tests, and one body in two places
+            is one too many. */}
+        {sendsVariant && (
+          <>
+            <label className="field-label step-body-pick">
+              Body
+              <select
+                value={pinned ? pinned.id : ''}
+                onChange={(e) => set({ bodyId: e.target.value })}
+              >
+                {!pinned && <option value="">{step.bodyId ? '(deleted — pick another)' : '—'}</option>}
+                {variants.map((b) => <option key={b.id} value={b.id}>{b.name}</option>)}
+              </select>
+              <HelpTip>
+                This step always sends the body picked here. Switching the active body under
+                Tests does not change it; editing this body's text there does.
+              </HelpTip>
+            </label>
+            {pinned && (
+              <div className="step-shell-cmd step-body-copy">
+                <code>{pinned.content || '(empty body)'}</code>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* A body set on the step itself (save_flow overrides.body) wins over
+            the variant — worth showing, since it is what actually goes out. */}
         {savedHttp && step.overrides?.body != null && (
-          <div
-            className="step-shell-cmd step-body-copy"
-            title="This step's own copy, taken from the saved request each time you open this dialog. Edit the body where it is saved, under Tests."
-          >
-            <code>{step.overrides.body || '(empty body)'}</code>
-          </div>
+          <>
+            <div className="field-label">
+              Step’s own body
+              <HelpTip>Sent instead of the body picked above.</HelpTip>
+              <button
+                type="button"
+                className="btn-secondary step-body-remove"
+                onClick={() => set({ overrides: withBodyOverride(step.overrides, undefined) })}
+              >Remove</button>
+            </div>
+            <div className="step-shell-cmd step-body-copy">
+              <code>{step.overrides.body || '(empty body)'}</code>
+            </div>
+          </>
         )}
 
         {/* A multipart form has no single string to copy, so it stays the

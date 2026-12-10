@@ -659,6 +659,22 @@ async function runShellStep({
   };
 }
 
+// The saved request as this step sends it: with the body variant the step
+// pinned, whichever one is active under Tests. A pinned variant that has since
+// been deleted is an error rather than a quiet fall back to another body — the
+// step would pass or fail on a payload nobody chose for it. A request whose
+// body type sends no variant (none, form) has nothing to pin.
+function withStepBody(step: Step, request: RunnableHttpRequest): RunnableHttpRequest | string {
+  if (step.mode !== 'saved' || !step.bodyId) return request;
+  if ((request.bodies || []).some((b) => b.id === step.bodyId)) {
+    return { ...request, activeBodyId: step.bodyId };
+  }
+  if (request.bodyType === 'json' || request.bodyType === 'text') {
+    return 'The body variant this step sends was deleted from the request — pick another one in the step.';
+  }
+  return request;
+}
+
 interface RunHttpStepArgs {
   step: Step;
   collection: Collection | null;
@@ -893,9 +909,13 @@ async function runFlow(
         }
         const { collection, request } = target;
         if (request.kind === 'shell') return runCommandStep(shellSpec(step, request, env?.id));
+        const sent = withStepBody(step, request);
+        if (typeof sent === 'string') {
+          return { entry: { ...base, ok: false, error: sent }, retryable: false };
+        }
         return {
           entry: await runHttpStep({
-            step, collection, request, base, runVars, env, abortSignal, cookieJar,
+            step, collection, request: sent, base, runVars, env, abortSignal, cookieJar,
           }),
           retryable: true,
         };

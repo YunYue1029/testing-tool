@@ -94,6 +94,12 @@ Flows — testing a whole feature, not one endpoint:
   {{$randomEmail}} are generated fresh at each use — unique test data per run,
   e.g. an email no earlier run registered. Extract it from the response when a
   later step needs the same value.
+- A saved step sends one of its request's body variants, pinned on the step
+  (body_variant, by name): a login with "admin" and "viewer" bodies is two
+  steps naming each. Left out, save_flow keeps the step's current pin, or pins
+  the variant active right now. Switching the active variant (or sending
+  another with run_saved_request) never changes what a flow sends; editing
+  the pinned variant's content does.
 - Debugging one step: run_flow_step with the vars a run_flow returned, so the
   ids earlier steps captured still resolve, instead of rerunning the chain.
 - run_flows runs a flow folder (or flow_ids, or everything) as a regression

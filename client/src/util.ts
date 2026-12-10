@@ -273,22 +273,8 @@ export function activeBody(request: HttpRequest): RequestBody | undefined {
     || (request.bodies || [])[0];
 }
 
-// The body a flow step takes a copy of when it points at a saved request. A
-// flow borrows the request's frame — its url, headers and auth, and any later
-// fix to them — but the payload is the case the flow is making, so the step
-// carries its own: editing a request under Tests to try something must not
-// quietly rewrite what every flow using it sends. A form body has no single
-// string to copy (the override would replace the multipart fields with a plain
-// body) and 'none' has nothing to copy, so both keep following the request.
-export function copyableBody(request: SavedRequest | null | undefined): string | undefined {
-  if (!request || request.kind === 'shell') return undefined;
-  const type = request.bodyType || 'none';
-  if (type === 'none' || type === 'form') return undefined;
-  return activeBody(request)?.content || '';
-}
-
-// Overrides with the copied body set, or with it dropped when there is nothing
-// to copy. An overrides object with nothing left in it is stored as none at
+// Overrides with the body set, or with it dropped when `body` is undefined.
+// An overrides object with nothing left in it is stored as none at
 // all, so a step that overrides nothing reads as one.
 export function withBodyOverride(
   overrides: Overrides | undefined, body: string | undefined,

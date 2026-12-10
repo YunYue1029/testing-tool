@@ -494,6 +494,7 @@ function shapeFlow(
       // just {{base_url}}.
       collectionId: s.collectionId || null,
       requestId: s.requestId || null,
+      ...(typeof s.bodyId === 'string' && s.bodyId ? { bodyId: s.bodyId } : {}),
       request: inlineRequest(s.request),
       // Shell mode: the command line, and where and how long it may run.
       // Kept as typed — {{vars}} are resolved at run time, not here.

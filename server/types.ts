@@ -285,6 +285,11 @@ export interface Step {
   // Optional in inline mode, where it contributes only base_url and auth.
   collectionId: string | null;
   requestId: string | null;
+  // Which of the saved request's body variants this step sends. Pinned on the
+  // step, so switching the active body under Tests to try something leaves
+  // every flow alone. Absent only on a step saved before steps pinned one —
+  // that step still sends whichever variant is active.
+  bodyId?: string;
   request?: InlineRequest;
   command: string;
   cwd: string;

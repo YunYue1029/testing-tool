@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { api } from '../api.ts';
 import { folderPath } from '../../server/resolve.ts';
 import {
-  clipped, flowOut, requireEnv, stepIn, stepsFromMcp, varsToRows, varValue,
+  clipped, flowOut, pinStepBodies, requireEnv, stepIn, stepsFromMcp, varsToRows, varValue,
 } from '../shape.ts';
 import type { FlowReport, StepReport } from '../../server/types.ts';
 import type { Tool } from '../server.ts';
@@ -167,7 +167,7 @@ export function register(tool: Tool): void {
       'Create (no flow_id) or update (flow_id) a flow: name, description, folder_id, environment, ' +
       'vars, shell_session, shell_cwd, cookie_jar and steps — each mode "inline" ' +
       '(inline:{method,url,headers,params,body_type,body,auth,follow_redirects}), "shell" ' +
-      '(command, cwd) or "saved" (collection_id + request_id), with extract, assert, when, script, ' +
+      '(command, cwd) or "saved" (collection_id + request_id, optional body_variant), with extract, assert, when, script, ' +
       'always, enabled, retry, timeout_ms, overrides. steps always replace the stored list ' +
       'whole; on update every other omitted field is kept (omitting folder_id leaves a new flow ' +
       'at the root). environment pins ' +
@@ -199,6 +199,8 @@ export function register(tool: Tool): void {
     if (environment !== undefined) {
       environmentId = environment ? (await requireEnv(environment)).id : null;
     }
+    const shaped = stepsFromMcp(steps || []);
+    await pinStepBodies(steps || [], shaped, prev);
     const record = {
       name,
       description: description !== undefined ? description : (prev ? prev.description || '' : ''),
@@ -214,7 +216,7 @@ export function register(tool: Tool): void {
         cwd: shell_cwd !== undefined ? shell_cwd : ((prev && prev.shell && prev.shell.cwd) || ''),
       },
       cookieJar: cookie_jar !== undefined ? cookie_jar : !!(prev && prev.cookieJar),
-      steps: stepsFromMcp(steps || []),
+      steps: shaped,
     };
     const saved = flow_id
       ? await api.updateFlow(flow_id, { ...record, id: flow_id })
