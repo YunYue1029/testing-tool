@@ -565,7 +565,7 @@ input[type=checkbox], input[type=radio] { box-shadow: none; accent-color: var(--
   display: flex; gap: 16px; margin-top: 8px; color: var(--muted); font-size: 12px;
 }
 .flow-step-flags label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
-.step-extracted { margin-top: 6px; color: var(--muted); font-size: 12px; }
+.step-extracted { margin-top: 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .step-response { margin-top: 10px; border-top: 1px solid var(--border); padding-top: 8px; }
 .step-response-meta {
   display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 6px;
@@ -1066,9 +1066,14 @@ input[type=checkbox], input[type=radio] { box-shadow: none; accent-color: var(--
 .resp-code { flex: 1; }
 .shell-output .resp-code { flex: 0 1 auto; max-height: 60vh; }
 .shell-stderr > .cm-editor .cm-content { color: var(--red); }
-/* A step's bodies in a run report: a dozen lines, then they scroll. */
+/* What a step got back is as tall as it is: the detail panel around it already
+   scrolls, and a second scroll inside that one is a letterbox to read through.
+   What it sent stops at a dozen lines, so the response is not pushed away, and
+   stdout stops short of the screen when there is a stderr under it to reach. */
 .step-code { margin-top: 6px; }
-.step-code > .cm-editor { max-height: 200px; font-size: 12px; }
+.step-code > .cm-editor { font-size: 12px; }
+.step-sent .step-code > .cm-editor { max-height: 200px; }
+.step-code:has(~ .shell-stderr) > .cm-editor { max-height: 60vh; }
 /* Editors grow with what is typed, from a few lines to most of the screen. */
 .body-code > .cm-editor, .script-code > .cm-editor { min-height: 160px; max-height: 60vh; }
 .step-body-code > .cm-editor { min-height: 70px; max-height: 40vh; }
